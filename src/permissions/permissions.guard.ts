@@ -35,6 +35,9 @@ export function permissionRequirementForRequest(request: Request): Requirement |
   // (ومدير الشركة على شركته) وتحصر الحذف النهائي في المدير.
   if (/\/mv\/trash(\/|$)/.test(path)) return null;
 
+  // «إعدادات التقييم» خاصة بكل مستخدم: الخدمة تقصر القراءة والحفظ على إعدادات المستخدم نفسه.
+  if (/\/mv\/valuation-settings(\/|$)/.test(path)) return null;
+
   if (/\/locations\//.test(path)) {
     return method === "GET" ? null : { superAdminOnly: true };
   }

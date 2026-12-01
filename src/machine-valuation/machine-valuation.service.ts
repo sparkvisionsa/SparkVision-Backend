@@ -10,7 +10,7 @@ import {
   UnauthorizedException,
 } from "@nestjs/common";
 import { readFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { assetUploadImageId, mongoAssetPhotos, mongoAssetHasImage } from "./asset-upload-idempotency";
 import { assetMediaRevision } from "./asset-media-realtime";
 import { ATTACHMENT_FIELDS, attachmentWorkspaceUpdate } from "./attachment-workspace";
@@ -38,6 +38,7 @@ import {
 } from "./collections";
 import type { AssetType } from "@/assets/types";
 import {
+  MV_PROJECT_STAGES,
   MV_PROJECT_WORKFLOW_STATUSES,
   MV_PROJECT_WORKFLOW_STATUS_META,
 } from "./types";
@@ -50,6 +51,7 @@ import type {
   MvProjectReportData,
   MvProjectReportType,
   MvProjectWorkflowStatus,
+  MvProjectStage,
   MvReportCustomField,
   MvReportCustomFieldType,
   MvReportCustomSection,
@@ -164,8 +166,23 @@ function toId(raw: string): ObjectId {
 }
 
 function normalizeWorkflowStatus(raw: unknown): MvProjectWorkflowStatus {
-  if (raw === "review" || raw === "approved" || raw === "new") return raw;
+  if ((MV_PROJECT_WORKFLOW_STATUSES as readonly string[]).includes(raw as string)) {
+    return raw as MvProjectWorkflowStatus;
+  }
+  // القيم القديمة قبل توسيع الحالات.
+  if (raw === "review") return "in_progress";
+  if (raw === "approved") return "completed";
   return "new";
+}
+
+function isMvProjectStage(raw: unknown): raw is MvProjectStage {
+  return (MV_PROJECT_STAGES as readonly string[]).includes(raw as string);
+}
+
+/** المرحلة المحفوظة، أو مشتقة من الحالة للمستندات القديمة. */
+function projectStage(doc: Pick<MvProjectDoc, "stage" | "workflowStatus">): MvProjectStage {
+  if (isMvProjectStage(doc.stage)) return doc.stage;
+  return normalizeWorkflowStatus(doc.workflowStatus) === "completed" ? "client_received" : "new";
 }
 
 function normalizeReportType(raw: unknown): MvProjectReportType {
@@ -1171,6 +1188,64 @@ function sanitizeValuationAccountingWorkspaceForPersist(raw: unknown): Record<st
   return obj;
 }
 
+/** حد حجم حالة «تقييم الأصول» لأصل واحد (المقارنات وأسلوب التكلفة) */
+const MV_ASSET_VALUATION_MAX_JSON_CHARS = 400_000;
+/** حد حجم إعدادات «تقييم الأصول» على مستوى المشروع (الفئات والأعمدة والحالات) */
+const MV_ASSET_VALUATION_SETTINGS_MAX_JSON_CHARS = 1_000_000;
+
+/** ينسخ قيمة JSON مع حذف المفاتيح غير الآمنة في Mongo (تبدأ بـ ‎$‎ أو تحوي نقطة). */
+export function cloneMongoSafeJson(value: unknown, depth = 0): unknown {
+  if (depth > 40) throw new BadRequestException("JSON nesting is too deep");
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) return value.map((item) => cloneMongoSafeJson(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (!key || key.startsWith("$") || key.includes(".") || item === undefined) continue;
+      out[key] = cloneMongoSafeJson(item, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+/** يتحقق من كائن JSON معتم (حالة تقييم أصل أو إعدادات تقييم المشروع) قبل الحفظ. */
+function sanitizeOpaqueJsonObjectForPersist(
+  raw: unknown,
+  label: string,
+  maxChars: number,
+): Record<string, unknown> | null {
+  if (raw === null) return null;
+  let value = raw;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      throw new BadRequestException(`${label} must be valid JSON`);
+    }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new BadRequestException(`${label} must be an object`);
+  }
+  const cleaned = cloneMongoSafeJson(value) as Record<string, unknown>;
+  if (JSON.stringify(cleaned).length > maxChars) {
+    throw new BadRequestException(`${label} exceeds maximum allowed size`);
+  }
+  return cleaned;
+}
+
+function sanitizeOpaqueJsonObjectForClient(raw: unknown): Record<string, unknown> | null {
+  if (raw == null) return null;
+  try {
+    const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    return value as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 function sanitizeValuationAccountingWorkspaceForClient(raw: unknown | undefined | null): unknown {
   if (raw == null) return undefined;
   try {
@@ -1420,106 +1495,143 @@ function mongoPicAssetReportImagesCount(): Record<string, unknown> {
   };
 }
 
-/**
- * عدّ صور الأصول لملخص المشروع (شاشة التقرير النهائي).
- * الصور الحية تعيش في GridFS (`scope: asset-images`) بعد النقل من مجلدات Pic،
- * بينما `assets.images` قد تكون فارغة — لذلك نأخذ الأكبر بين العدّين بعد إزالة التكرار.
- */
-async function countProjectAssetImagesForSummary(db: Db, projectId: ObjectId): Promise<number> {
-  const picImageCountExpr = {
-    $cond: [
-      { $gte: [{ $ifNull: ["$imageCount", -1] }, 0] },
-      { $max: [0, { $floor: "$imageCount" }] },
-      mongoPicAssetImagesCount("$images"),
-    ],
-  };
-  const [picAgg, gridFsAgg] = await Promise.all([
-    db
-      .collection<AssetDoc>(ASSETS_COLLECTION)
-      .aggregate<{ imageCount?: number }>([
-        { $match: { projectId, ...MV_PHOTO_FOLDER_FILTER } },
-        {
-          $group: {
-            _id: null,
-            imageCount: { $sum: picImageCountExpr },
-          },
-        },
-      ])
-      .toArray()
-      .catch(() => [] as { imageCount?: number }[]),
-    db
-      .collection(MV_FILES_FILES_COLLECTION)
-      .aggregate<{ imageCount?: number }>(
-        [
-          {
-            $match: {
-              "metadata.projectId": projectId,
-              "metadata.scope": "asset-images",
-            },
-          },
-          { $set: { __mvDedupeKey: assetImageDedupeKeyMongoExpr() } },
-          { $group: { _id: "$__mvDedupeKey" } },
-          { $count: "imageCount" },
-        ],
-        { allowDiskUse: true },
-      )
-      .toArray()
-      .catch(() => [] as { imageCount?: number }[]),
-  ]);
-  return Math.max(
-    toSafeNonNegativeInt(picAgg[0]?.imageCount),
-    toSafeNonNegativeInt(gridFsAgg[0]?.imageCount),
-  );
+type AssetImageFileRow = {
+  _id: ObjectId;
+  filename?: string;
+  length?: number;
+  uploadDate?: Date;
+  metadata?: MvStoredFileMetadata;
+};
+
+function assetImageMirrorKey(picAssetId: unknown, sourceUrl: string): string {
+  return `${String(picAssetId ?? "")}::${stableAssetImageSourceUrl(sourceUrl)}`;
 }
 
 /**
- * عدّ صور الأصول المحددة للتقرير من المصدرين الدائمين.
- * `assets.images` هو المصدر المرجعي لصور التطبيق والروابط الخارجية، وGridFS هو
- * المصدر المرجعي لملفات الرفع. المزامنة تجعل العدّين متساويين للصور المشتركة؛
- * أخذ الأكبر يمنع عدّ المرآة مرتين ويشمل الصور الموجودة في مصدر واحد فقط.
+ * نسخ المعاينة (‎mv_files‎ ذات ‎sourceUrl‎) التي اختفت صورتها الأصلية من ‎assets.images‎.
+ * الصورة المحفوظة كرابط داخل الأصل هي المرجع، ونسختها تُنشأ للتصدير والتنزيل فقط: إن حُذفت
+ * الصورة (من النظام أو من تطبيق المعاينة مباشرة) لا يجوز أن تبقى نسختها محسوبة أو معروضة
+ * أو مُصدَّرة. الملفات المرفوعة مباشرة (بلا ‎sourceUrl‎) لا تتأثر.
  */
-async function countProjectSelectedAssetImagesForSummary(
-  db: Db,
-  projectId: ObjectId,
-): Promise<number> {
-  const [picAgg, gridFsAgg] = await Promise.all([
+async function staleAssetImageMirrorIds(db: Db, projectId: ObjectId): Promise<ObjectId[]> {
+  const mirrors = await db
+    .collection<AssetImageFileRow>(MV_FILES_FILES_COLLECTION)
+    .find({
+      "metadata.projectId": projectId,
+      "metadata.scope": "asset-images",
+      "metadata.picAssetId": { $exists: true, $ne: null },
+      "metadata.sourceUrl": { $type: "string", $ne: "" },
+    } as never)
+    .project<{ _id: ObjectId; metadata?: { picAssetId?: unknown; sourceUrl?: string } }>({
+      "metadata.picAssetId": 1,
+      "metadata.sourceUrl": 1,
+    })
+    .toArray();
+  if (mirrors.length === 0) return [];
+  const assetIds = new Map<string, ObjectId>();
+  for (const mirror of mirrors) {
+    const id = tryCoerceToObjectId(mirror.metadata?.picAssetId);
+    if (id) assetIds.set(id.toString(), id);
+  }
+  const live = new Set<string>();
+  const assets = db
+    .collection<AssetDoc>(ASSETS_COLLECTION)
+    .find({ projectId, _id: { $in: [...assetIds.values()] }, ...MV_PHOTO_FOLDER_FILTER })
+    .project<{ _id: ObjectId; images?: unknown }>({ images: 1 });
+  for await (const asset of assets) {
+    for (const image of flattenPicAssetImagesRaw(asset.images)) {
+      const external = picAssetExternalImageUrl(image);
+      if (external) live.add(assetImageMirrorKey(asset._id, external.url));
+    }
+  }
+  return mirrors
+    .filter((mirror) => !live.has(assetImageMirrorKey(mirror.metadata?.picAssetId, mirror.metadata?.sourceUrl ?? "")))
+    .map((mirror) => mirror._id);
+}
+
+/** مرشّح ملفات صور الأصول الحية في المشروع — يُستخدم في كل عدّ وسرد وتنزيل ودمج. */
+async function liveAssetImageFilesFilter(db: Db, projectId: ObjectId): Promise<Record<string, unknown>> {
+  const stale = await staleAssetImageMirrorIds(db, projectId);
+  return {
+    "metadata.projectId": projectId,
+    "metadata.scope": "asset-images",
+    ...(stale.length > 0 ? { _id: { $nin: stale } } : {}),
+  };
+}
+
+function isPicAssetVideoRef(image: unknown): boolean {
+  if (!image || typeof image !== "object" || image instanceof ObjectId) return false;
+  const row = image as { mediaType?: unknown; mimeType?: unknown; url?: unknown };
+  return (
+    String(row.mediaType ?? "").toLowerCase() === "video" ||
+    /^video\//i.test(String(row.mimeType ?? "")) ||
+    /\.(mp4|webm|mov|m4v|ogv|mkv)(\?|#|$)/i.test(String(row.url ?? ""))
+  );
+}
+
+export type ProjectAssetImagesSummary = { total: number; selected: number; stamp: string };
+
+/**
+ * صور أصول المشروع كما يعرضها التقرير تماماً: اتحاد ‎assets.images‎ وملفات ‎mv_files‎ الحية
+ * بعد توحيد الصورة الواحدة (نفس الملف أو نفس الرابط)، والصورة محددة للتقرير إن حُددت في أي
+ * من المصدرين. كان العدّ السابق يأخذ الأكبر بين المصدرين: فبعد حذف صورة يظل العدد القديم من
+ * المصدر الآخر، وإن توزعت الصور بين المصدرين يظهر عدد أقل من الفعلي.
+ * ‎`stamp`‎ بصمة القائمة (الصور وترتيبها وتحديدها) لمعرفة إن كانت معاينة محفوظة قد تقادمت.
+ */
+async function summarizeProjectAssetImages(db: Db, projectId: ObjectId): Promise<ProjectAssetImagesSummary> {
+  const filter = await liveAssetImageFilesFilter(db, projectId);
+  const [assets, fileRows] = await Promise.all([
     db
       .collection<AssetDoc>(ASSETS_COLLECTION)
-      .aggregate<{ imageCount?: number }>([
-        { $match: { projectId, ...MV_PHOTO_FOLDER_FILTER } },
-        {
-          $group: {
-            _id: null,
-            imageCount: { $sum: mongoPicAssetReportImagesCount() },
-          },
-        },
-      ])
-      .toArray()
-      .catch(() => [] as { imageCount?: number }[]),
+      .find({ projectId, ...MV_PHOTO_FOLDER_FILTER, ...picAssetImagesExistFilter() })
+      .project<{ _id: ObjectId; images?: unknown }>({ images: 1 })
+      .sort({ _id: 1 })
+      .toArray(),
     db
-      .collection(MV_FILES_FILES_COLLECTION)
-      .aggregate<{ imageCount?: number }>(
-        [
-          {
-            $match: {
-              "metadata.projectId": projectId,
-              "metadata.scope": "asset-images",
-              "metadata.includeInReport": true,
-            },
-          },
-          { $set: { __mvDedupeKey: assetImageDedupeKeyMongoExpr() } },
-          { $group: { _id: "$__mvDedupeKey" } },
-          { $count: "imageCount" },
-        ],
-        { allowDiskUse: true },
-      )
-      .toArray()
-      .catch(() => [] as { imageCount?: number }[]),
+      .collection<AssetImageFileRow>(MV_FILES_FILES_COLLECTION)
+      .find(filter as never)
+      .project<AssetImageFileRow>({
+        filename: 1,
+        uploadDate: 1,
+        "metadata.picAssetId": 1,
+        "metadata.sourceUrl": 1,
+        "metadata.relativePath": 1,
+        "metadata.originalFileName": 1,
+        "metadata.mimeType": 1,
+        "metadata.includeInReport": 1,
+        "metadata.displayOrder": 1,
+      })
+      .sort({ _id: 1 })
+      .toArray(),
   ]);
-  return Math.max(
-    toSafeNonNegativeInt(picAgg[0]?.imageCount),
-    toSafeNonNegativeInt(gridFsAgg[0]?.imageCount),
-  );
+
+  const included = new Map<string, boolean>();
+  const add = (key: string, selected: boolean) => included.set(key, included.get(key) === true || selected);
+  const hash = createHash("sha256");
+
+  for (const file of dedupeAssetImageFileDocs(fileRows)) {
+    const meta = file.metadata;
+    if (String(meta?.mimeType ?? "").toLowerCase().startsWith("video/")) continue;
+    const sourceUrl = typeof meta?.sourceUrl === "string" ? meta.sourceUrl.trim() : "";
+    const key = sourceUrl ? `url:${stableAssetImageSourceUrl(sourceUrl)}` : `file:${file._id.toString()}`;
+    add(key, meta?.includeInReport === true);
+    hash.update(`${key}|${meta?.includeInReport === true}|${meta?.displayOrder ?? ""}\n`);
+  }
+  for (const asset of assets) {
+    for (const image of flattenPicAssetImagesRaw(asset.images)) {
+      if (isPicAssetVideoRef(image)) continue;
+      const external = picAssetExternalImageUrl(image);
+      const fileId = external ? null : picAssetImageFileObjectId(image);
+      if (!external && !fileId) continue;
+      const key = external ? `url:${stableAssetImageSourceUrl(external.url)}` : `file:${fileId!.toString()}`;
+      add(key, picAssetImageIncludeInReport(image));
+      hash.update(`${asset._id.toString()}|${key}|${picAssetImageIncludeInReport(image)}\n`);
+    }
+  }
+
+  let selected = 0;
+  for (const value of included.values()) if (value) selected += 1;
+  return { total: included.size, selected, stamp: hash.digest("hex").slice(0, 32) };
 }
 
 function emptyPicAssetImagesObject(): Record<string, unknown> {
@@ -1783,12 +1895,15 @@ function picAssetImageMatchesFileId(image: unknown, fileId: ObjectId): boolean {
   return !!oid && oid.equals(fileId);
 }
 
-/** يزيل صورة مرتبطة بـ fileId مع الحفاظ على شكل المصفوفة أو الكائن المصنّف. */
-function removePicAssetImageByFileId(raw: unknown, fileId: ObjectId): { next: unknown; changed: boolean } {
+/** يزيل الصور المطابقة مع الحفاظ على شكل المصفوفة أو الكائن المصنّف. */
+function removePicAssetImagesWhere(
+  raw: unknown,
+  matches: (image: unknown) => boolean,
+): { next: unknown; changed: boolean } {
   let changed = false;
   if (Array.isArray(raw)) {
     const next = raw.filter((image) => {
-      const keep = !picAssetImageMatchesFileId(image, fileId);
+      const keep = !matches(image);
       if (!keep) changed = true;
       return keep;
     });
@@ -1802,14 +1917,14 @@ function removePicAssetImageByFileId(raw: unknown, fileId: ObjectId): { next: un
     if (value == null) continue;
     if (Array.isArray(value)) {
       const filtered = value.filter((image) => {
-        const keep = !picAssetImageMatchesFileId(image, fileId);
+        const keep = !matches(image);
         if (!keep) changed = true;
         return keep;
       });
       next[key] = filtered;
       continue;
     }
-    if (typeof value === "object" && picAssetImageMatchesFileId(value, fileId)) {
+    if (typeof value === "object" && matches(value)) {
       next[key] = key === "other" ? [] : null;
       changed = true;
     }
@@ -3131,6 +3246,7 @@ function serializePicAsset(pic: PicAssetMongoDoc, idFallback?: { _id: ObjectId; 
     newAssetLocation: serializePicAssetLocation((pic as { newAssetLocation?: unknown }).newAssetLocation),
     asset_source: resolveAssetSource(pic),
     rawData: serializePicAssetRawData((pic as { rawData?: unknown }).rawData),
+    valuation: sanitizeOpaqueJsonObjectForClient((pic as { valuation?: unknown }).valuation),
   };
 }
 
@@ -4129,6 +4245,8 @@ async function backfillPicAssetGridFsImagesAsAssetFiles(
   for (const folder of picFolders) {
     const images = flattenPicAssetImagesRaw(folder.images);
     images.forEach((image, imageIndex) => {
+      // الفيديو لا يدخل التقرير ولا ملف الصور؛ لا ننزّله لصنع نسخة منه.
+      if (isPicAssetVideoRef(image)) return;
       const fileId = picAssetImageFileObjectId(image);
       const folderName = sanitizeUploadedPathPart(folder.name || "asset");
       if (fileId) {
@@ -4267,9 +4385,13 @@ async function backfillPicAssetGridFsImagesAsAssetFiles(
 }
 
 const assetImageBackfillJobs = new Map<string, Promise<void>>();
-const assetImageBackfillCompletedAt = new Map<string, number>();
+const assetImageBackfillCompleted = new Map<string, { at: number; revision: string }>();
 const ASSET_IMAGE_BACKFILL_COOLDOWN_MS = 5 * 60_000;
 
+/**
+ * المهلة توفّر إعادة العمل على صور لم تتغير فقط: بعد أي إضافة أو حذف أو تغيير تحديد (بصمة
+ * الوسائط تغيّرت) يُعاد التجهيز فوراً، وإلا خرج ملف Word/PowerPoint بصور قديمة حتى تنتهي المهلة.
+ */
 function runAssetImageBackfill(
   db: Awaited<ReturnType<typeof getMongoDb>>,
   projectId: ObjectId,
@@ -4277,16 +4399,24 @@ function runAssetImageBackfill(
 ): Promise<void> {
   const key = projectId.toString();
   const current = assetImageBackfillJobs.get(key);
-  if (current) return current;
-  const lastCompletedAt = assetImageBackfillCompletedAt.get(key) ?? 0;
-  if (!options.force && Date.now() - lastCompletedAt < ASSET_IMAGE_BACKFILL_COOLDOWN_MS) {
-    return Promise.resolve();
+  if (current) {
+    // مهمة بدأت قبل تغيير لاحق قد لا تراه: ننتظرها ثم نتحقق من البصمة من جديد.
+    return current.catch(() => undefined).then(() => runAssetImageBackfill(db, projectId));
   }
   let job: Promise<void>;
-  job = backfillPicAssetGridFsImagesAsAssetFiles(db, projectId)
-    .then(() => {
-      assetImageBackfillCompletedAt.set(key, Date.now());
-    })
+  job = (async () => {
+    const revision = await assetMediaRevision(db, projectId);
+    const last = assetImageBackfillCompleted.get(key);
+    if (
+      !options.force &&
+      last?.revision === revision &&
+      Date.now() - last.at < ASSET_IMAGE_BACKFILL_COOLDOWN_MS
+    ) {
+      return;
+    }
+    await backfillPicAssetGridFsImagesAsAssetFiles(db, projectId);
+    assetImageBackfillCompleted.set(key, { at: Date.now(), revision });
+  })()
     .catch((error) => {
       console.warn(
         `[machine-valuation] asset image backfill failed for ${key}: ${error instanceof Error ? error.message : String(error)}`,
@@ -5734,8 +5864,31 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     nextValue: unknown,
   ) {
     const assetName = picAssetDisplayName(pic);
-    for (const placement of removedPicAssetMedia((pic as unknown as Record<string, unknown>)[field], nextValue)) {
-      await createMvTrashEntry(db, ctx, {
+    const removed = removedPicAssetMedia((pic as unknown as Record<string, unknown>)[field], nextValue);
+    if (removed.length === 0) return;
+    // نسخة المعاينة تُنقل مع صورتها إلى السجل نفسه: تختفي من التقرير فوراً وتعود معها عند الاستعادة.
+    const mirrorIds = new Map<string, ObjectId[]>();
+    if (field === "images") {
+      const mirrors = await db
+        .collection<AssetImageFileRow>(MV_FILES_FILES_COLLECTION)
+        .find({
+          "metadata.projectId": project._id,
+          "metadata.scope": "asset-images",
+          "metadata.picAssetId": pic._id,
+          "metadata.sourceUrl": { $type: "string", $ne: "" },
+        } as never)
+        .project<{ _id: ObjectId; metadata?: { sourceUrl?: string } }>({ "metadata.sourceUrl": 1 })
+        .toArray();
+      for (const mirror of mirrors) {
+        const key = stableAssetImageSourceUrl(mirror.metadata?.sourceUrl ?? "");
+        mirrorIds.set(key, [...(mirrorIds.get(key) ?? []), mirror._id]);
+      }
+    }
+    for (const placement of removed) {
+      const external = field === "images" ? picAssetExternalImageUrl(placement.image) : null;
+      const mirrors = external ? mirrorIds.get(stableAssetImageSourceUrl(external.url)) ?? [] : [];
+      const trashId = await createMvTrashEntry(db, ctx, {
+        hasFiles: mirrors.length > 0,
         kind: field === "images" ? "assetImage" : "assetVoiceNote",
         label: picAssetMediaLabel(placement.image, assetName),
         location: assetName || null,
@@ -5743,6 +5896,9 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         data: { picAssetId: pic._id, fileId: picAssetImageFileObjectId(placement.image) },
         payload: [{ role: "mediaRef", doc: { picAssetId: pic._id, field, ...placement } }],
       });
+      if (mirrors.length > 0) {
+        await detachMvFilesToTrash(db, trashId, { _id: { $in: mirrors }, "metadata.projectId": project._id });
+      }
     }
   }
 
@@ -6283,6 +6439,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       updatedAt: 1,
       userId: 1,
       workflowStatus: 1,
+      stage: 1,
       reportType: 1,
       reportData: {
         reportDataModelId: 1,
@@ -6361,21 +6518,23 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         }),
       db
         .collection<AssetDoc>(ASSETS_COLLECTION)
-        .aggregate<{ _id: ObjectId | null; picAssetCount: number; imageCount: number }>([
+        .aggregate<{
+          _id: ObjectId | null;
+          picAssetCount: number;
+          imageCount: number;
+          valuedAssetCount: number;
+        }>([
           { $match: { projectId: { $in: projectIds }, ...MV_PHOTO_FOLDER_FILTER } },
           {
             $group: {
               _id: "$projectId",
               picAssetCount: { $sum: 1 },
-              imageCount: {
-                $sum: {
-                  $cond: [
-                    { $gte: [{ $ifNull: ["$imageCount", -1] }, 0] },
-                    { $max: [0, { $floor: "$imageCount" }] },
-                    mongoPicAssetImagesCount("$images"),
-                  ],
-                },
+              // «تقييم الأصول»: الأصل محدّد «التقييم مكتمل» (valuation.x.val.done).
+              valuedAssetCount: {
+                $sum: { $cond: [{ $eq: ["$valuation.x.val.done", true] }, 1, 0] },
               },
+              // العدد الفعلي للصور؛ الحقل المخزن ‎imageCount‎ لا يتغير عند الحذف.
+              imageCount: { $sum: mongoPicAssetImagesCount("$images") },
             },
           },
         ])
@@ -6384,7 +6543,12 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           this.logger.warn(
             `listProjects: pic asset aggregate failed: ${err instanceof Error ? err.message : String(err)}`,
           );
-          return [] as { _id: ObjectId | null; picAssetCount: number; imageCount: number }[];
+          return [] as {
+            _id: ObjectId | null;
+            picAssetCount: number;
+            imageCount: number;
+            valuedAssetCount: number;
+          }[];
         }),
       col
         .aggregate<{ _id: ObjectId; valuationAccountImageCount: number }>([
@@ -6406,13 +6570,20 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           return [] as { _id: ObjectId; valuationAccountImageCount: number }[];
         }),
       col
-        .aggregate<{ _id: ObjectId; clientDocumentImageCount: number }>([
+        .aggregate<{
+          _id: ObjectId;
+          clientDocumentImageCount: number;
+          sceCertificateImageCount: number;
+        }>([
           { $match: { _id: { $in: projectIds } } },
           {
             $project: {
               _id: 1,
               clientDocumentImageCount: mongoSafeArraySize(
                 "$clientDocumentsWorkspace.images",
+              ),
+              sceCertificateImageCount: mongoSafeArraySize(
+                "$sceCertificateWorkspace.images",
               ),
             },
           },
@@ -6422,7 +6593,11 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           this.logger.warn(
             `listProjects: client document image aggregate failed: ${err instanceof Error ? err.message : String(err)}`,
           );
-          return [] as { _id: ObjectId; clientDocumentImageCount: number }[];
+          return [] as {
+            _id: ObjectId;
+            clientDocumentImageCount: number;
+            sceCertificateImageCount: number;
+          }[];
         }),
     ]);
 
@@ -6451,8 +6626,9 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
               {
                 picAssetCount: toSafeNonNegativeInt(c.picAssetCount),
                 imageCount: toSafeNonNegativeInt(c.imageCount),
+                valuedAssetCount: toSafeNonNegativeInt(c.valuedAssetCount),
               },
-            ] as [string, { picAssetCount: number; imageCount: number }],
+            ] as [string, { picAssetCount: number; imageCount: number; valuedAssetCount: number }],
         ),
     );
     const valuationImageMap = new Map(
@@ -6472,6 +6648,17 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         .map(
           (row) =>
             [row._id.toString(), toSafeNonNegativeInt(row.clientDocumentImageCount)] as [
+              string,
+              number,
+            ],
+        ),
+    );
+    const sceCertificateImageMap = new Map(
+      clientDocumentImageAgg
+        .filter((row) => row._id != null)
+        .map(
+          (row) =>
+            [row._id.toString(), toSafeNonNegativeInt(row.sceCertificateImageCount)] as [
               string,
               number,
             ],
@@ -6516,6 +6703,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         const picAssetCount = toSafeNonNegativeInt(picAssetMap.get(idStr)?.picAssetCount);
         const valuationAccountImageCount = toSafeNonNegativeInt(valuationImageMap.get(idStr));
         const clientDocumentImageCount = toSafeNonNegativeInt(clientDocumentImageMap.get(idStr));
+        const sceCertificateImageCount = toSafeNonNegativeInt(sceCertificateImageMap.get(idStr));
+        const valuedAssetCount = toSafeNonNegativeInt(picAssetMap.get(idStr)?.valuedAssetCount);
 
         return {
           _id: idStr,
@@ -6540,14 +6729,22 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           picAssetCount,
           valuationAccountImageCount,
           clientDocumentImageCount,
+          sceCertificateImageCount,
+          valuedAssetCount,
           progressPct: computeMvProjectProgressPct({
             reportData: reportDataSummary,
             assetImageCount,
+            picAssetCount,
+            valuedAssetCount,
             valuationAccountImageCount,
             clientDocumentImageCount,
+            sceCertificateImageCount,
           }),
           workflowStatus: projectWorkflowStatus(p),
+          stage: projectStage(p),
           reportType: projectReportType(p),
+          /** ملخص خفيف: نوع المشروع (نموذج بيانات التقرير) وحقول اكتمال الخطوات لصفحة المشاريع. */
+          ...(reportDataSummary ? { reportData: reportDataSummary } : {}),
           createdByUserId: (() => {
             const id = tryCoerceToObjectId(p.userId);
             return id?.toString() ?? (typeof p.userId === "string" ? p.userId : null);
@@ -6681,6 +6878,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       createdAt: now,
       updatedAt: now,
       workflowStatus: "new",
+      stage: "new",
       reportType,
       reportData: initialReportData,
       locations,
@@ -6705,6 +6903,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
       workflowStatus: "new" as const,
+      stage: "new" as const,
       reportType,
       reportData: initialReportData,
       locations,
@@ -6813,6 +7012,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           createdAt: 1,
           updatedAt: 1,
           workflowStatus: 1,
+          stage: 1,
           reportType: 1,
           reportData: 1,
           locations: 1,
@@ -6850,6 +7050,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           createdAt: 1,
           updatedAt: 1,
           workflowStatus: 1,
+          stage: 1,
           reportType: 1,
           reportData: 1,
           locations: 1,
@@ -6880,6 +7081,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         createdAt: mvProjectDateToIso(updated.createdAt),
         updatedAt: mvProjectDateToIso(updated.updatedAt),
         workflowStatus: projectWorkflowStatus(updated),
+        stage: projectStage(updated),
         reportType: projectReportType(updated),
         reportData: reportDataWithSerialReference(updated.reportData, updated.referenceNumber),
         locations: sanitizeProjectLocations(updated.locations, false),
@@ -6906,6 +7108,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     ctx: MvAccessContext,
     body?: {
       workflowStatus?: string;
+      stage?: string;
       name?: string;
       reportType?: string;
       reportData?: unknown;
@@ -6913,6 +7116,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       contacts?: unknown;
       inspectionAssignments?: unknown;
       valuationAccountingWorkspace?: unknown | null;
+      assetValuationSettings?: unknown | null;
       attachmentKnownIds?: Partial<Record<string, { sources: string[]; images: string[] }>>;
       valuationReadyExcelWorkspace?: unknown | null;
       clientDocumentsWorkspace?: unknown | null;
@@ -6929,6 +7133,11 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
 
     if (b.workflowStatus !== undefined && b.workflowStatus !== null) {
       $set.workflowStatus = normalizeWorkflowStatus(b.workflowStatus);
+    }
+
+    if (b.stage !== undefined && b.stage !== null) {
+      if (!isMvProjectStage(b.stage)) throw new BadRequestException("Invalid project stage");
+      $set.stage = b.stage;
     }
 
     if (b.name !== undefined) {
@@ -7012,6 +7221,14 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           b.valuationAccountingWorkspace,
         );
       }
+    }
+
+    if (b.assetValuationSettings !== undefined) {
+      $set.assetValuationSettings = sanitizeOpaqueJsonObjectForPersist(
+        b.assetValuationSettings,
+        "assetValuationSettings",
+        MV_ASSET_VALUATION_SETTINGS_MAX_JSON_CHARS,
+      );
     }
 
     if (b.valuationReadyExcelWorkspace !== undefined) {
@@ -7102,6 +7319,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         createdAt: mvProjectDateToIso(updated.createdAt),
         updatedAt: mvProjectDateToIso(updated.updatedAt),
         workflowStatus: projectWorkflowStatus(updated),
+        stage: projectStage(updated),
         reportType: projectReportType(updated),
         reportData: reportDataWithSerialReference(updated.reportData, updated.referenceNumber),
         locations: sanitizeProjectLocations(updated.locations, false),
@@ -7120,6 +7338,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         valuationAccountingWorkspace: sanitizeValuationAccountingWorkspaceForClient(
           updated.valuationAccountingWorkspace,
         ),
+        assetValuationSettings: sanitizeOpaqueJsonObjectForClient(updated.assetValuationSettings),
         valuationReadyExcelWorkspace: sanitizeValuationReadyExcelWorkspaceForClient(
           updated.valuationReadyExcelWorkspace,
         ),
@@ -7150,11 +7369,25 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
 
     /** مسار خفيف لشاشة بيانات التقرير: بدون شجرة مجلدات وبدون مساحات صور ثقيلة. */
     if (picAssetMode === "report") {
-      const [creatorOid, assetImageCount, selectedAssetImageCount] = await Promise.all([
-        Promise.resolve(tryCoerceToObjectId(project.userId)),
-        countProjectAssetImagesForSummary(db, _id),
-        countProjectSelectedAssetImagesForSummary(db, _id),
-      ]);
+      const creatorOid = tryCoerceToObjectId(project.userId);
+      // عند تعذّر العدّ لا نعيد صفراً مضلِّلاً: تبقى القيمة غير معروفة وتعيد الواجهة المحاولة.
+      const assetImages = await summarizeProjectAssetImages(db, _id).catch((error) => {
+        this.logger.warn(
+          `getProject: asset image summary failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return null;
+      });
+      const reportMediaStamp = assetImages
+        ? createHash("sha256")
+            .update(assetImages.stamp)
+            .update(JSON.stringify([
+              project.valuationAccountingWorkspace ?? null,
+              project.clientDocumentsWorkspace ?? null,
+              project.sceCertificateWorkspace ?? null,
+            ]))
+            .digest("hex")
+            .slice(0, 32)
+        : undefined;
       const creator = creatorOid
         ? await getAuthCollections(db).users.findOne(
             { _id: creatorOid },
@@ -7194,6 +7427,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           createdAt: mvProjectDateToIso(project.createdAt),
           updatedAt: mvProjectDateToIso(project.updatedAt),
           workflowStatus: projectWorkflowStatus(project),
+          stage: projectStage(project),
           reportType: projectReportType(project),
           reportData: reportDataWithSerialReference(project.reportData, project.referenceNumber),
           locations: sanitizeProjectLocations(project.locations, false),
@@ -7204,8 +7438,9 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           ).map(serializeInspectionAssignment),
           sheetCount: 0,
           subProjectCount: 0,
-          assetImageCount,
-          selectedAssetImageCount,
+          assetImageCount: assetImages?.total,
+          selectedAssetImageCount: assetImages?.selected,
+          reportMediaStamp,
           valuationAccountImageCount,
           clientDocumentImageCount,
           sceCertificateImageCount,
@@ -7384,6 +7619,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         createdAt: mvProjectDateToIso(project.createdAt),
         updatedAt: mvProjectDateToIso(project.updatedAt),
         workflowStatus: projectWorkflowStatus(project),
+        stage: projectStage(project),
         reportType: projectReportType(project),
         reportData: reportDataWithSerialReference(project.reportData, project.referenceNumber),
         locations: sanitizeProjectLocations(project.locations, false),
@@ -7404,6 +7640,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         valuationAccountingWorkspace: sanitizeValuationAccountingWorkspaceForClient(
           project.valuationAccountingWorkspace,
         ),
+        assetValuationSettings: sanitizeOpaqueJsonObjectForClient(project.assetValuationSettings),
         valuationReadyExcelWorkspace: sanitizeValuationReadyExcelWorkspaceForClient(
           project.valuationReadyExcelWorkspace,
         ),
@@ -8065,7 +8302,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           name: PERMISSION_PREVIEW_PROJECT_NAME,
           permissionPreview: true,
           permissionPreviewVersion: PERMISSION_PREVIEW_VERSION,
-          workflowStatus: "review",
+          workflowStatus: "in_progress",
+          stage: "review",
           reportType: "simple",
           reportData,
           updatedAt: now,
@@ -8772,6 +9010,51 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     return { items };
   }
 
+  /**
+   * يحمّل صورة لوحة البيانات لأصل لقراءتها آليًا. يُقبل الطلب فقط إذا كانت الصورة
+   * هي المعيّنة «صورة لوحة البيانات» للأصل (‎valuation.media.plate‎) وضمن صوره.
+   */
+  async loadAssetNameplateImage(
+    projectId: string,
+    subId: string,
+    ctx: MvAccessContext,
+    key: unknown,
+  ): Promise<{ key: string; buffer: Buffer }> {
+    const wanted = typeof key === "string" ? key.trim() : "";
+    if (!wanted) throw new BadRequestException("حدد صورة لوحة البيانات أولًا.");
+    const row = await this.getSubProject(projectId, subId, ctx);
+    const pic = (row as { picAsset?: { images?: unknown[]; valuation?: unknown } | null }).picAsset;
+    if (!pic) throw new NotFoundException("الأصل غير موجود.");
+    const media = (pic.valuation as { media?: { plate?: unknown } } | null | undefined)?.media;
+    if (!media || media.plate !== wanted) {
+      throw new BadRequestException("الصورة المطلوبة ليست صورة لوحة البيانات المعيّنة لهذا الأصل.");
+    }
+    const image = (pic.images ?? []).find((item) => {
+      const im = item as { fileId?: string; _id?: string; url?: string };
+      return (im.fileId || im._id || im.url) === wanted;
+    }) as { fileId?: string; url?: string } | undefined;
+    if (!image) throw new BadRequestException("صورة لوحة البيانات لم تعد ضمن صور الأصل.");
+    const MAX = 25 * 1024 * 1024;
+    if (image.fileId) {
+      const download = await this.getProjectFileDownload(projectId, image.fileId, ctx);
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of download.stream as AsyncIterable<Buffer | Uint8Array>) {
+        size += chunk.length;
+        if (size > MAX) throw new BadRequestException("صورة اللوحة كبيرة جدًا للقراءة.");
+        chunks.push(Buffer.from(chunk));
+      }
+      return { key: wanted, buffer: Buffer.concat(chunks) };
+    }
+    const url = String(image.url ?? "");
+    if (!/^https?:\/\//i.test(url)) throw new BadRequestException("رابط صورة اللوحة غير صالح.");
+    const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+    if (!response.ok) throw new BadRequestException("تعذّر تحميل صورة اللوحة.");
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > MAX) throw new BadRequestException("صورة اللوحة كبيرة جدًا للقراءة.");
+    return { key: wanted, buffer };
+  }
+
   async getSubProject(projectId: string, subId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const pid = toId(projectId);
@@ -9161,6 +9444,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         "images",
         "imageReportSelections",
         "voiceNotes",
+        "valuation",
       ].some((key) => Object.prototype.hasOwnProperty.call(body, key));
     if (hasNodePatch && !hasPicPatch) {
       return this.patchPhotoNodeMeta(projectId, subId, ctx, body);
@@ -9358,6 +9642,13 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         b.voiceNotes as unknown,
         "voiceNotes",
       ) as never;
+    }
+    if (b.valuation !== undefined) {
+      $set.valuation = sanitizeOpaqueJsonObjectForPersist(
+        b.valuation,
+        "valuation",
+        MV_ASSET_VALUATION_MAX_JSON_CHARS,
+      );
     }
 
     if (Object.keys($set).length === 0 && !validMediaNoop) {
@@ -10197,10 +10488,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       metadata?: MvStoredFileMetadata;
     };
     const collection = db.collection<AssetFileRow>(MV_FILES_FILES_COLLECTION);
-    const filter = {
-      "metadata.projectId": pid,
-      "metadata.scope": "asset-images",
-    };
+    const filter = await liveAssetImageFilesFilter(db, pid);
 
     if (page && page !== "skip-backfill") {
       const limit = Number.isFinite(page.limit)
@@ -10265,7 +10553,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       };
     }
 
-    const files = dedupeAssetImageFileDocs(await collection.find(filter).toArray());
+    const files = dedupeAssetImageFileDocs(await collection.find(filter as never).toArray());
 
     files.sort(compareAssetImageGridDocs);
     return files.map((file) => mapStoredFileDoc(file));
@@ -10304,6 +10592,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     await runAssetImageBackfill(db, pid, { force: true });
 
     const photosRoot = await this.ensurePhotosRootFolder(db, pid);
+    const liveFilesFilter = await liveAssetImageFilesFilter(db, pid);
     const [itemFolders, picFolders, assetFiles] = await Promise.all([
       db
         .collection<MvItemDoc>(MV_ITEMS_COLLECTION)
@@ -10321,10 +10610,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           uploadDate?: Date;
           metadata?: MvStoredFileMetadata;
         }>(MV_FILES_FILES_COLLECTION)
-        .find({
-          "metadata.projectId": pid,
-          "metadata.scope": "asset-images",
-        })
+        .find(liveFilesFilter as never)
         .toArray(),
     ]);
     const dedupedAssetFiles = dedupeAssetImageFileDocs(assetFiles);
@@ -11881,10 +12167,23 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     const now = new Date();
     const ops: AnyBulkWriteOperation<AssetDoc>[] = [];
     const mediaRefs: Array<{ role: string; doc: unknown }> = [];
+    // حذف نسخة معاينة يعني حذف صورتها: لو بقي رابطها داخل الأصل لعادت للظهور مع أول تصدير.
+    const mirrorOf =
+      file.metadata?.scope === "asset-images" &&
+      file.metadata.picAssetId &&
+      typeof file.metadata.sourceUrl === "string" &&
+      file.metadata.sourceUrl.trim()
+        ? assetImageMirrorKey(file.metadata.picAssetId, file.metadata.sourceUrl)
+        : null;
     for (const folder of folders) {
-      const { next, changed } = removePicAssetImageByFileId(folder.images, fid);
+      const matches = (image: unknown) => {
+        if (picAssetImageMatchesFileId(image, fid)) return true;
+        const external = mirrorOf ? picAssetExternalImageUrl(image) : null;
+        return external != null && assetImageMirrorKey(folder._id, external.url) === mirrorOf;
+      };
+      const { next, changed } = removePicAssetImagesWhere(folder.images, matches);
       if (!changed) continue;
-      for (const placement of locatePicAssetMedia(folder.images, (image) => picAssetImageMatchesFileId(image, fid))) {
+      for (const placement of locatePicAssetMedia(folder.images, matches)) {
         mediaRefs.push({ role: "mediaRef", doc: { picAssetId: folder._id, field: "images", ...placement } });
       }
       ops.push({

@@ -10,6 +10,8 @@ import { DataExtractionService } from "./data-extraction.service";
 import { DataExtractionHistoryService } from "./data-extraction-history.service";
 import { AttachmentUploadService } from "./attachment-upload.service";
 import { AssetMediaRealtimeService } from "./asset-media-realtime";
+import { NameplateOcrService } from "./nameplate-ocr.service";
+import { ValuationSettingsService } from "./valuation-settings.service";
 
 @Module({
   controllers: [MachineValuationController],
@@ -24,6 +26,8 @@ import { AssetMediaRealtimeService } from "./asset-media-realtime";
     PptxTemplateMergeService,
     DataExtractionService,
     DataExtractionHistoryService,
+    NameplateOcrService,
+    ValuationSettingsService,
   ],
 })
 export class MachineValuationModule {}
