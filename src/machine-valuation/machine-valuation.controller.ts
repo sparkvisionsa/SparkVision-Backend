@@ -1304,6 +1304,7 @@ export class MachineValuationController {
       imageLayout?: {
         imagesPerRow?: number;
         imagesPerPage?: number;
+        valuationImagesPerPage?: number;
         clientImagesPerRow?: number;
         clientImagesPerPage?: number;
         imageQuality?: number;
@@ -1336,6 +1337,7 @@ export class MachineValuationController {
       imageLayout?: {
         assetImagesPerRow?: number;
         clientImagesPerRow?: number;
+        valuationImagesPerSlide?: number;
       };
     },
   ) {

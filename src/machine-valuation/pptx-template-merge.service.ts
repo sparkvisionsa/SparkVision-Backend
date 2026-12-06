@@ -39,6 +39,7 @@ type PptxMergeRequest = {
   imageLayout?: {
     assetImagesPerRow?: number;
     clientImagesPerRow?: number;
+    valuationImagesPerSlide?: number;
   };
 };
 
@@ -60,6 +61,7 @@ type PptxWorkerStats = {
 type PptxImageLayout = {
   assetImagesPerRow: number;
   clientImagesPerRow: number;
+  valuationImagesPerSlide: number;
 };
 
 type PptxWorkerManifest = {
@@ -118,6 +120,10 @@ function sanitizePptxImageLayout(value: unknown): PptxImageLayout {
   return {
     assetImagesPerRow: perRow(input.assetImagesPerRow, 3),
     clientImagesPerRow: perRow(input.clientImagesPerRow, 2),
+    valuationImagesPerSlide: (() => {
+      const value = Math.trunc(Number(input.valuationImagesPerSlide));
+      return Number.isFinite(value) ? Math.max(0, Math.min(6, value)) : 0;
+    })(),
   };
 }
 
@@ -822,6 +828,7 @@ export class PptxTemplateMergeService {
       const imageLayout = sanitizePptxImageLayout({
         assetImagesPerRow: reportData.pptxAssetImagesPerRow,
         clientImagesPerRow: reportData.pptxClientImagesPerRow,
+        valuationImagesPerSlide: reportData.pptxValuationImagesPerSlide,
         ...(body.imageLayout ?? {}),
       });
       const reportIdentity = await loadReportTemplateIdentity(project.companyId ?? ctx.companyId);

@@ -1194,6 +1194,35 @@ def test_toc_keeps_template_font_direction_and_styles() -> None:
     assert body_font == "Tajawal"
 
 
+def test_valuation_images_pack_by_height_and_respect_manual_limit() -> None:
+    from docx import Document
+
+    images = [make_solid_jpeg(2400, 300, (30 + index * 20, 100, 180)) for index in range(3)]
+
+    def render(page_limit: int) -> tuple[int, int]:
+        doc = Document()
+        body = doc.element.body
+        inserted, _ = worker.insert_image_grid_pages(
+            doc,
+            body,
+            max(0, len(body) - 1),
+            images.copy(),
+            "valuation_pages",
+            1,
+            page_limit,
+            None,
+        )
+        page_breaks = sum(
+            1
+            for node in body.iter(worker.docx_qn("w:br"))
+            if node.get(worker.docx_qn("w:type")) == "page"
+        )
+        return inserted, page_breaks
+
+    assert render(0) == (3, 0), "wide valuation images should share one page in automatic mode"
+    assert render(1) == (3, 2), "manual limit of one must force one valuation image per page"
+
+
 def main() -> None:
     test_stretch_fills_uniform_canvas_without_crop_or_pad()
     print("OK: image canvas regression")
@@ -1218,6 +1247,8 @@ def main() -> None:
     print("OK: certificate image is large, centered, and keeps its aspect ratio")
     test_toc_keeps_template_font_direction_and_styles()
     print("OK: TOC keeps template font, direction, tabs, and styles")
+    test_valuation_images_pack_by_height_and_respect_manual_limit()
+    print("OK: valuation images pack by height and respect the manual page limit")
 
 
 if __name__ == "__main__":
