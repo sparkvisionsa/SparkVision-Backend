@@ -86,6 +86,8 @@ async function toTransactionJson(
 
     isOpened: d.isOpened ?? false,
     isCompleted: d.isCompleted ?? false,
+    reportId: (d as any).reportId ?? null,
+    taqeemStatus: (d as any).taqeemStatus ?? null,
 
     createdAt: d.createdAt.toISOString(),
     updatedAt: d.updatedAt.toISOString(),
