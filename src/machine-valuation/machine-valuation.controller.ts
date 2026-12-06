@@ -41,6 +41,8 @@ import {
 import { MV_INSPECTOR_FILE_MAX_BYTES } from "./inspector-files.constants";
 import { decodeUploadFilename } from "./sheet-rows.util";
 import type { MvAccessContext, MvSpreadsheetMeta, PicAssetPatch } from "./types";
+import { NameplateOcrService } from "./nameplate-ocr.service";
+import { ValuationSettingsService } from "./valuation-settings.service";
 import {
   applyContextCookies,
   resolveRequestContext,
@@ -110,10 +112,36 @@ export class MachineValuationController {
     private readonly pptxTemplateMerge: PptxTemplateMergeService,
     private readonly dataExtraction: DataExtractionService,
     private readonly extractionHistory: DataExtractionHistoryService,
+    private readonly nameplateOcr: NameplateOcrService,
+    private readonly valuationSettings: ValuationSettingsService,
   ) {}
 
   private publishRealtime(projectId: string, type: MvRealtimeEventType, reason: string) {
     this.mvRealtime.publish(projectId, type, reason);
+  }
+
+  /* ───────── إعدادات التقييم (لكل مستخدم) ───────── */
+
+  @Get("valuation-settings")
+  async getValuationSettings(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    res.setHeader("Cache-Control", "private, no-store");
+    return this.valuationSettings.get(toMvAccess(context));
+  }
+
+  @Put("valuation-settings")
+  async saveValuationSettings(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Body() body: unknown) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    return this.valuationSettings.save(toMvAccess(context), body);
+  }
+
+  @Delete("valuation-settings")
+  async resetValuationSettings(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    return this.valuationSettings.reset(toMvAccess(context));
   }
 
   @Post("data-extraction")
@@ -265,6 +293,36 @@ export class MachineValuationController {
     const context = await resolveRequestContext(req);
     applyContextCookies(res, context);
     return this.mvService.permanentlyDeleteProject(id, toMvAccess(context));
+  }
+
+  /* ───────── سلة المحذوفات ───────── */
+
+  /** كل ما حُذف داخل النظام: يرى المستخدم محذوفاته، ومدير الشركة محذوفات كل مستخدمي شركته. */
+  @Get("trash")
+  async listTrash(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    res.setHeader("Cache-Control", "private, no-store");
+    return this.mvService.listTrash(toMvAccess(context));
+  }
+
+  @Post("trash/:id/restore")
+  async restoreTrashItem(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    const result = await this.mvService.restoreTrashItem(id, toMvAccess(context));
+    if (result.projectId) {
+      this.publishRealtime(result.projectId, "asset-folders-changed", "trash:restore");
+      this.publishRealtime(result.projectId, "asset-images-changed", "trash:restore");
+    }
+    return result;
+  }
+
+  @Delete("trash/:id")
+  async purgeTrashItem(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    return this.mvService.purgeTrashItem(id, toMvAccess(context));
   }
 
   @Get("project-workflow-statuses")
@@ -526,6 +584,7 @@ export class MachineValuationController {
     @Body()
     body: {
       workflowStatus?: string;
+      stage?: string;
       name?: string;
       reportType?: string;
       reportData?: unknown;
@@ -533,6 +592,7 @@ export class MachineValuationController {
       contacts?: unknown[];
       inspectionAssignments?: unknown[];
       valuationAccountingWorkspace?: unknown | null;
+      assetValuationSettings?: unknown | null;
       valuationReadyExcelWorkspace?: unknown | null;
       clientDocumentsWorkspace?: unknown | null;
       sceCertificateWorkspace?: unknown | null;
@@ -543,6 +603,19 @@ export class MachineValuationController {
     return this.mvService.updateProject(id, toMvAccess(context), body ?? {});
   }
 
+  /** حفظ تلقائي خفيف لمواقع المعاينة وأرقام التواصل (بدون بيانات التقرير). */
+  @Patch("projects/:id/locations")
+  async patchProjectLocations(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("id") id: string,
+    @Body() body: { locations?: unknown[]; contacts?: unknown[] },
+  ) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    return this.mvService.saveProjectLocations(id, toMvAccess(context), body ?? {});
+  }
+
   @Patch("projects/:id")
   async patchProject(
     @Req() req: Request,
@@ -551,6 +624,7 @@ export class MachineValuationController {
     @Body()
     body: {
       workflowStatus?: string;
+      stage?: string;
       name?: string;
       reportType?: string;
       reportData?: unknown;
@@ -558,6 +632,7 @@ export class MachineValuationController {
       contacts?: unknown[];
       inspectionAssignments?: unknown[];
       valuationAccountingWorkspace?: unknown | null;
+      assetValuationSettings?: unknown | null;
       valuationReadyExcelWorkspace?: unknown | null;
       clientDocumentsWorkspace?: unknown | null;
       sceCertificateWorkspace?: unknown | null;
@@ -668,6 +743,22 @@ export class MachineValuationController {
     this.publishRealtime(pid, "asset-images-changed", "subproject:patch");
     this.publishRealtime(pid, "asset-folders-changed", "subproject:patch");
     return result;
+  }
+
+  /** قراءة صورة لوحة البيانات المعيّنة للأصل (صفحة «تقييم الأصول»). */
+  @Post("projects/:pid/subprojects/:sid/nameplate-ocr")
+  async readAssetNameplate(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("pid") pid: string,
+    @Param("sid") sid: string,
+    @Body() body: { key?: unknown },
+  ) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    const image = await this.mvService.loadAssetNameplateImage(pid, sid, toMvAccess(context), body?.key);
+    const result = await this.nameplateOcr.read(image.buffer);
+    return { key: image.key, at: new Date().toISOString(), ...result };
   }
 
   @Delete("projects/:pid/subprojects/:sid")

@@ -36,17 +36,33 @@ function isReportPreviewStepComplete(data?: MvProjectReportData | null): boolean
 export type MvProjectProgressInput = {
   reportData?: MvProjectReportData | null;
   assetImageCount?: number;
+  /** عدد أصول المشروع، وعدد ما حُدّد منها «التقييم مكتمل» في «تقييم الأصول». */
+  picAssetCount?: number;
+  valuedAssetCount?: number;
   valuationAccountImageCount?: number;
   clientDocumentImageCount?: number;
+  sceCertificateImageCount?: number;
 };
 
+/**
+ * نسبة التقدّم = الخطوات المكتملة من تبويبات المشروع الخمسة بالترتيب:
+ * بيانات التقرير، الأصول، تقييم الأصول، المرفقات، التقرير النهائي.
+ * (نفس منطق `computeCompletedSimpleReportSteps` في الواجهة.)
+ */
 export function computeMvProjectProgressPct(input: MvProjectProgressInput): number {
   let completed = 0;
+  const assetCount = input.picAssetCount ?? 0;
 
   if (isSimpleReportDataStepComplete(input.reportData)) completed += 1;
   if ((input.assetImageCount ?? 0) > 0) completed += 1;
-  if ((input.valuationAccountImageCount ?? 0) > 0) completed += 1;
-  if ((input.clientDocumentImageCount ?? 0) > 0) completed += 1;
+  if (assetCount > 0 && (input.valuedAssetCount ?? 0) >= assetCount) completed += 1;
+  if (
+    (input.clientDocumentImageCount ?? 0) > 0 ||
+    (input.sceCertificateImageCount ?? 0) > 0 ||
+    (input.valuationAccountImageCount ?? 0) > 0
+  ) {
+    completed += 1;
+  }
   if (isReportPreviewStepComplete(input.reportData)) completed += 1;
 
   return Math.round((completed / SIMPLE_REPORT_STEP_COUNT) * 100);

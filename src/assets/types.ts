@@ -117,6 +117,11 @@ export interface AssetBaseFields {
   valuationMethod?: string | null;
   valuationDate?: string | null;
   valuedBy?: string | null;
+  /**
+   * حالة صفحة «تقييم الأصول» لهذا الأصل (المواصفات الإضافية، المقارنات، أسلوب التكلفة…)
+   * ككائن JSON معتم يُدار من الواجهة. الحقول المشتركة مع تبويب الأصول تبقى في جذر الوثيقة.
+   */
+  valuation?: Record<string, unknown> | null;
 }
 
 export interface VehicleAssetFields {

@@ -108,9 +108,20 @@ export class RealtimeService implements OnModuleDestroy {
       if (actor && recipients.has(actor.userId)) socket.emit("support:notifications", { at: new Date().toISOString() });
     }
   }
-  resourceChanged(companyId: string | null, userId: string, resource: string, projectId?: string) {
+  /**
+   * `meta` describes the write without carrying any record: which part changed
+   * (`scope`), how (`method`), and which browser tab sent it (`origin`), so that
+   * tab can tell its own echo from somebody else's change.
+   */
+  resourceChanged(
+    companyId: string | null, userId: string, resource: string, projectId?: string,
+    meta: { scope?: string; method?: string; origin?: string; actorId?: string } = {},
+  ) {
     const rooms = companyId ? [`company:${companyId}`, "system:admins"] : [`user:${userId}:personal`, "system:admins"];
-    this.io?.to(rooms).emit("resource:changed", { resource, projectId, at: new Date().toISOString() });
+    this.io?.to(rooms).emit("resource:changed", {
+      resource, projectId, scope: meta.scope, method: meta.method, origin: meta.origin,
+      actorId: meta.actorId, at: new Date().toISOString(),
+    });
   }
   assetsInvalidated() {
     this.io?.emit("resource:changed", { resource: "assets", at: new Date().toISOString() });

@@ -67,7 +67,8 @@ export class AssetMediaRealtimeService implements OnApplicationBootstrap, OnModu
     if (projectId === "*") { this.realtime.assetsInvalidated(); return; }
     const project = await db.collection(MV_PROJECTS_COLLECTION).findOne({ _id: new ObjectId(projectId) }, { projection: { companyId: 1, userId: 1 } });
     if (!project) return;
-    this.realtime.resourceChanged(project.companyId?.toString() ?? null, project.userId?.toString() ?? "", "assets", projectId);
+    // A database change has no known author or browser tab: it is never anybody's own echo.
+    this.realtime.resourceChanged(project.companyId?.toString() ?? null, project.userId?.toString() ?? "", "assets", projectId, { scope: "media" });
   }
 
   private scheduleRetry() {

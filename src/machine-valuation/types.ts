@@ -33,8 +33,17 @@ export interface MvSpreadsheetMeta {
   cellStyles?: (MvCellStyle | null)[][];
 }
 
-/** حالة سير المشروع (تحديث يدوي): جديد ← مراجعة ← معتمدة */
-export const MV_PROJECT_WORKFLOW_STATUSES = ["new", "review", "approved"] as const;
+/**
+ * حالة المشروع (تحديث يدوي): جديد / قيد التنفيذ / مكتمل / معلق / ملغي.
+ * القيم القديمة تُقرأ كالتالي: `review` ← `in_progress`، `approved` ← `completed`.
+ */
+export const MV_PROJECT_WORKFLOW_STATUSES = [
+  "new",
+  "in_progress",
+  "completed",
+  "on_hold",
+  "cancelled",
+] as const;
 export type MvProjectWorkflowStatus = (typeof MV_PROJECT_WORKFLOW_STATUSES)[number];
 
 export const MV_PROJECT_WORKFLOW_STATUS_META: Record<
@@ -42,9 +51,25 @@ export const MV_PROJECT_WORKFLOW_STATUS_META: Record<
   { labelAr: string; labelEn: string }
 > = {
   new: { labelAr: "جديد", labelEn: "New" },
-  review: { labelAr: "قيد المراجعة", labelEn: "Under review" },
-  approved: { labelAr: "معتمد", labelEn: "Approved" },
+  in_progress: { labelAr: "قيد التنفيذ", labelEn: "In progress" },
+  completed: { labelAr: "مكتمل", labelEn: "Completed" },
+  on_hold: { labelAr: "معلق", labelEn: "On hold" },
+  cancelled: { labelAr: "ملغي", labelEn: "Cancelled" },
 };
+
+/** مرحلة المشروع في دورة العمل (تحديث يدوي من صفحة المشاريع). */
+export const MV_PROJECT_STAGES = [
+  "new",
+  "inspection",
+  "audit",
+  "valuation",
+  "review",
+  "client_approval",
+  "final_report",
+  "qima",
+  "client_received",
+] as const;
+export type MvProjectStage = (typeof MV_PROJECT_STAGES)[number];
 
 export const MV_PROJECT_REPORT_TYPES = ["simple", "advanced"] as const;
 export type MvProjectReportType = (typeof MV_PROJECT_REPORT_TYPES)[number];
@@ -100,9 +125,31 @@ export interface MvReportCustomSection {
   title: string;
 }
 
+/**
+ * The project's own copy of the report-data model it was set up with.
+ * A project keeps working (fields, sections, labels) even after the company
+ * edits or deletes the original model.
+ */
+export interface MvReportDataModelSnapshotField {
+  id: string;
+  label: string;
+  sourceKey: string;
+  type: MvReportCustomFieldType;
+  required: boolean;
+  system?: boolean;
+}
+
+export interface MvReportDataModelSnapshot {
+  id: string;
+  name: string;
+  sections: Array<{ id: string; title: string; fields: MvReportDataModelSnapshotField[] }>;
+}
+
 export interface MvProjectReportData {
   /** Company report-data model selected for this simplified project. */
   reportDataModelId?: string;
+  /** Project-owned copy of the selected report-data model. */
+  reportDataModelSnapshot?: MvReportDataModelSnapshot;
   /** Company report-section model selected for this project's final report. */
   reportSectionModelId?: string;
   reportReference?: string;
@@ -305,7 +352,9 @@ export interface MvProjectDoc {
   /** الرقم المرجعي المنسّق حسب إعدادات الشركة، مثل SV000001. */
   referenceNumber?: string | null;
   /** اختياري؛ المستندات القديمة تُعامل كـ `new` */
-  workflowStatus?: MvProjectWorkflowStatus;
+  workflowStatus?: MvProjectWorkflowStatus | "review" | "approved";
+  /** مرحلة المشروع؛ المستندات القديمة تُشتق من الحالة (مكتمل ← استلام العميل، غير ذلك ← جديد). */
+  stage?: MvProjectStage;
   /** نوع مسار التقرير: مبسط حالياً، ومتقدم لاحقاً. */
   reportType?: MvProjectReportType;
   /** بيانات التقرير التي تُملأ من كارد "بيانات التقرير". */
@@ -320,6 +369,8 @@ export interface MvProjectDoc {
    * الملفات الثنائية: يُفضَّل DigitalOcean Spaces (مع ‎spacesKey‎ في ‎fs.files‎) عند التهيئة؛ وإلا GridFS.
    */
   valuationAccountingWorkspace?: unknown;
+  /** إعدادات صفحة «تقييم الأصول» على مستوى المشروع (الحالات، فئات الأصول وأعمدتها، أعمدة التكلفة). */
+  assetValuationSettings?: Record<string, unknown> | null;
   /**
    * حالة مسار «إكسيل جاهز»: نتيجة الاستيراد + صور مقتطعة من الجدول (مرجع ملفات) + شريحة التقرير.
    */
@@ -438,6 +489,8 @@ export type PicAssetPatch = Partial<{
     url?: string;
   }>;
   voiceNotes: string[] | unknown[];
+  /** حالة صفحة «تقييم الأصول» لهذا الأصل — كائن JSON أو ‎null‎ للمسح. */
+  valuation: Record<string, unknown> | null;
 }>;
 
 /** @deprecated استخدم ‎PicAssetPatch‎ */
