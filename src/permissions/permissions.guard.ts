@@ -181,7 +181,16 @@ export class PermissionsGuard implements CanActivate {
       throw new ForbiddenException("هذا الإجراء متاح للمدير فقط.");
     }
 
-    if (!context.user || !context.companyMembership) return true;
+    // Every route that maps to a product permission needs a signed-in user.
+    // This used to `return true` for anonymous requests, which left any
+    // controller that forgot its own session check open to the public.
+    if (!context.user) throw new UnauthorizedException("يجب تسجيل الدخول.");
+    if (context.isUserBlocked || context.user.isBlocked) {
+      throw new ForbiddenException("الحساب موقوف.");
+    }
+    // Users without a company membership (super admins, assigned external
+    // inspectors) are authorized by the services and access helpers themselves.
+    if (!context.companyMembership) return true;
     if (context.user.role === "super_admin" || context.companyMembership.role === "company_admin") return true;
 
     const grants = await effectivePermissionGrants(await getMongoDb(), context, requirement.productId);

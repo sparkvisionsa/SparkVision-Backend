@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
-import { ObjectId } from "mongodb";
+import { ObjectId, type Filter } from "mongodb";
 import { getMongoDb } from "@/server/mongodb";
 
 import {
@@ -24,6 +24,7 @@ import {
 } from "@/server/models/clientsModule";
 
 import { DefaultValuesService } from "../default-values/default-values.service"; // adjust path
+import { recordTransactionUploads } from "../uploads/upload-owners";
 // ─── serialiser ───────────────────────────────────────────────────────────────
 
 // ─── serialiser ───────────────────────────────────────────────────────────────
@@ -344,6 +345,11 @@ function mergeFileFields(
   files: Express.Multer.File[],
 ): Record<string, string> {
   const merged = { ...rawFieldValues };
+  // A typed-in "/uploads/..." value would point this transaction at somebody
+  // else's file. Only paths of files uploaded with this request are kept.
+  for (const [fieldId, value] of Object.entries(merged)) {
+    if (typeof value === "string" && /^\/?uploads\//i.test(value.trim())) delete merged[fieldId];
+  }
   for (const file of files) {
     const fieldId = file.fieldname.replace(/^file__/, "");
     merged[fieldId] = `/uploads/${file.filename}`;
@@ -488,9 +494,21 @@ export class TransactionsMongoService {
 
     if (!ObjectId.isValid(normalized.clientId))
       throw new BadRequestException({ message: "العميل غير صالح" });
+    // The client must belong to the caller's company. Clients store companyId as an
+    // ObjectId (Mongoose schema); string and null are accepted for older rows.
+    const clientScope: Filter<ClientDoc> = { _id: new ObjectId(normalized.clientId) };
+    if (meta.companyId) {
+      (clientScope as Record<string, unknown>).companyId = {
+        $in: [
+          ...(ObjectId.isValid(meta.companyId) ? [new ObjectId(meta.companyId)] : []),
+          meta.companyId,
+          null,
+        ],
+      };
+    }
     const client = await db
       .collection<ClientDoc>(CLIENTS_COLLECTION)
-      .findOne({ _id: new ObjectId(normalized.clientId) });
+      .findOne(clientScope);
     if (!client) throw new BadRequestException({ message: "العميل غير موجود" });
 
     const mergedFieldValues = mergeFileFields(rawFieldValues, files);
@@ -532,6 +550,12 @@ export class TransactionsMongoService {
     const { insertedId } = await db
       .collection(TRANSACTIONS_COLLECTION)
       .insertOne(doc);
+    // Lets the authenticated /uploads route find which transaction owns each file.
+    await recordTransactionUploads(
+      files.map((file) => file.filename),
+      insertedId.toString(),
+      meta.companyId ?? null,
+    );
     const row = await db
       .collection<TransactionDoc>(TRANSACTIONS_COLLECTION)
       .findOne({ _id: insertedId });

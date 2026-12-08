@@ -63,11 +63,6 @@ export interface RequestContext {
   cookieState: CookieState;
 }
 
-function parseIpFromHeader(value: string | null) {
-  if (!value) return "";
-  return value.split(",")[0]?.trim() ?? "";
-}
-
 function readHeader(request: Request, name: string) {
   const value = request.headers[name.toLowerCase()];
   if (Array.isArray(value)) {
@@ -93,13 +88,22 @@ function readCookie(request: Request, name: string) {
   return undefined;
 }
 
+/**
+ * Client IP for tracking, guest limits and rate limits.
+ *
+ * The old version took the FIRST `X-Forwarded-For` entry, which is whatever the
+ * client chose to send. `request.ip` is computed by Express from
+ * `X-Forwarded-For` honouring the `trust proxy` setting (see `TRUST_PROXY_HOPS`
+ * in main.ts), so only addresses appended by our own proxies are believed.
+ * `cf-connecting-ip` is only read when the deployment says Cloudflare is in front.
+ */
 export function getRequestIp(request: Request) {
-  return (
-    parseIpFromHeader(readHeader(request, "x-forwarded-for")) ||
-    parseIpFromHeader(readHeader(request, "x-real-ip")) ||
-    readHeader(request, "cf-connecting-ip") ||
-    "0.0.0.0"
-  );
+  if (process.env.TRUST_CLOUDFLARE_IP_HEADER === "true") {
+    const cloudflareIp = readHeader(request, "cf-connecting-ip");
+    if (cloudflareIp) return cloudflareIp.trim();
+  }
+  const ip = request.ip || request.socket?.remoteAddress || "";
+  return ip.replace(/^::ffff:/, "") || "0.0.0.0";
 }
 
 function normalizeIpClass(ipAddress: string) {

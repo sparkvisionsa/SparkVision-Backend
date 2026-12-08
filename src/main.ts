@@ -13,8 +13,8 @@ import { WinstonModule } from "nest-winston";
 import { format, transports } from "winston";
 import { AppModule } from "./app.module";
 import { triggerSourceIndexWarmup } from "./server/source-indexes";
-import { join } from "path";
 import { RealtimeService } from "./realtime/realtime.service";
+import { uploadsAccessMiddleware } from "./uploads/uploads-access.middleware";
 
 function parseCorsOrigins() {
   const raw =
@@ -42,6 +42,12 @@ async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger,
   });
+
+  // How many reverse proxies sit in front of this process (load balancer, the
+  // Next.js /api proxy…). Express then takes the client IP from the right-most
+  // untrusted X-Forwarded-For entry, so clients cannot forge it. 0 = no proxy.
+  const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS ?? "1", 10);
+  app.set("trust proxy", Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
 
   app.useBodyParser("json", { limit: "100mb" });
   app.useBodyParser("urlencoded", { limit: "100mb", extended: true });
@@ -71,16 +77,10 @@ async function bootstrap() {
   app.use(compression());
   app.use(cookieParser());
 
-  app.useStaticAssets(join(process.cwd(), "uploads"), {
-    prefix: "/uploads",
-    setHeaders: (res, path) => {
-      if (path.endsWith(".pdf")) {
-        res.setHeader("Content-Type", "application/pdf");
-        res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-        res.setHeader("Cross-Origin-Embedder-Policy", "unsafe-none");
-      }
-    },
-  });
+  // /uploads used to be served by express.static to anyone with the URL
+  // (deeds, attachments, report templates). Each request is now checked against
+  // the session and the file's owner; see src/uploads/uploads-access.middleware.ts.
+  app.use("/uploads", uploadsAccessMiddleware());
 
   app.enableCors({
     origin: parseCorsOrigins(),

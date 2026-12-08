@@ -425,6 +425,20 @@ export class ClientsMongoService {
     return scope.companyId ? companyObjectIdFilter(scope.companyId) : {};
   }
 
+  /**
+   * Rows this company may change or delete. Unlike `scopedCompanyFilter`, legacy
+   * rows with no company are excluded: they are shown to every company, and
+   * writing to one used to re-assign it to whoever edited it first (or delete
+   * it for everybody). Assign legacy rows to their company with
+   * scripts/backfill-legacy-company.mjs. Super admins without an active company
+   * may still change anything.
+   */
+  private scopedWritableCompanyFilter(scope: ClientScope) {
+    return scope.companyId
+      ? { $or: [{ companyId: scope.companyId }, { companyId: scope.companyId.toString() }] }
+      : {};
+  }
+
   private scopedProductFilter(scope: ClientScope) {
     return productFilter(scope.productId);
   }
@@ -446,7 +460,7 @@ export class ClientsMongoService {
   ) {
     if (!Types.ObjectId.isValid(normalized.clientTypeId)) {
       throw new BadRequestException({
-        message: "Ù†ÙˆØ¹ Ø§Ù„Ø¹Ù…ÙŠÙ„ ØºÙŠØ± ØµØ§Ù„Ø­",
+        message: "نوع العميل غير صالح",
       });
     }
     const typeOk = await this.clientTypeModel
@@ -460,13 +474,13 @@ export class ClientsMongoService {
       .exec();
     if (!typeOk) {
       throw new BadRequestException({
-        message: "Ù†ÙˆØ¹ Ø§Ù„Ø¹Ù…ÙŠÙ„ ØºÙŠØ± ØµØ§Ù„Ø­",
+        message: "نوع العميل غير صالح",
       });
     }
     if (normalized.formTemplateId) {
       if (!Types.ObjectId.isValid(normalized.formTemplateId)) {
         throw new BadRequestException({
-          message: "Ø§Ù„Ù†Ù…ÙˆØ°Ø¬ ØºÙŠØ± Ù…ÙˆØ¬ÙˆØ¯",
+          message: "النموذج غير موجود",
         });
       }
       const tpl = await this.formTemplateModel
@@ -480,7 +494,7 @@ export class ClientsMongoService {
         .exec();
       if (!tpl)
         throw new BadRequestException({
-          message: "Ø§Ù„Ù†Ù…ÙˆØ°Ø¬ ØºÙŠØ± Ù…ÙˆØ¬ÙˆØ¯",
+          message: "النموذج غير موجود",
         });
     }
   }
@@ -540,7 +554,7 @@ export class ClientsMongoService {
         {
           _id: new Types.ObjectId(id),
           $and: [
-            this.scopedCompanyFilter(scope),
+            this.scopedWritableCompanyFilter(scope),
             this.scopedProductFilter(scope),
           ],
         },
@@ -591,7 +605,7 @@ export class ClientsMongoService {
       .deleteOne({
         _id: new Types.ObjectId(id),
         $and: [
-          this.scopedCompanyFilter(scope),
+          this.scopedWritableCompanyFilter(scope),
           this.scopedProductFilter(scope),
         ],
       })
@@ -761,7 +775,7 @@ export class ClientsMongoService {
         {
           _id: new Types.ObjectId(id),
           $and: [
-            this.scopedCompanyFilter(scope),
+            this.scopedWritableCompanyFilter(scope),
             this.scopedProductFilter(scope),
           ],
         },
@@ -796,7 +810,7 @@ export class ClientsMongoService {
       .deleteOne({
         _id: new Types.ObjectId(id),
         $and: [
-          this.scopedCompanyFilter(scope),
+          this.scopedWritableCompanyFilter(scope),
           this.scopedProductFilter(scope),
         ],
       })
@@ -807,7 +821,7 @@ export class ClientsMongoService {
       .updateMany(
         {
           $and: [
-            this.scopedClientFilter(scope, true),
+            this.scopedWritableCompanyFilter(scope),
             {
               $or: [
                 { formTemplateId: id },
@@ -912,12 +926,12 @@ export class ClientsMongoService {
       const row = await this.clientModel
         .findOne({
           _id: new Types.ObjectId(linkFromClientId),
-          $and: [this.scopedClientFilter(scope, true)],
+          $and: [this.scopedWritableCompanyFilter(scope)],
         })
         .exec();
       if (!row)
         throw new NotFoundException({
-          message: "Ø§Ù„Ø¹Ù…ÙŠÙ„ ØºÙŠØ± Ù…ÙˆØ¬ÙˆØ¯",
+          message: "العميل غير موجود",
         });
       const raw = row.toObject() as unknown as Record<string, unknown>;
       const productIds = normalizeProductIds(
@@ -949,7 +963,7 @@ export class ClientsMongoService {
         .exec();
       if (!updated)
         throw new NotFoundException({
-          message: "Ø§Ù„Ø¹Ù…ÙŠÙ„ ØºÙŠØ± Ù…ÙˆØ¬ÙˆØ¯",
+          message: "العميل غير موجود",
         });
       return toClientJson(updated, scope.productId);
     }
@@ -995,7 +1009,7 @@ export class ClientsMongoService {
     const existing = await this.clientModel
       .findOne({
         _id: new Types.ObjectId(id),
-        $and: [this.scopedClientFilter(scope, true)],
+        $and: [this.scopedWritableCompanyFilter(scope)],
       })
       .exec();
     if (!existing) throw new NotFoundException({ message: "العميل غير موجود" });
@@ -1047,7 +1061,7 @@ export class ClientsMongoService {
     const existing = await this.clientModel
       .findOne({
         _id: new Types.ObjectId(id),
-        $and: [this.scopedClientFilter(scope, true)],
+        $and: [this.scopedWritableCompanyFilter(scope)],
       })
       .exec();
     if (!existing) throw new NotFoundException({ message: "العميل غير موجود" });
