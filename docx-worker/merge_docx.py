@@ -2932,7 +2932,7 @@ def make_docx_valuation_image_element(
     section_metrics: tuple[int, int, int, int, int, int] | None = None,
     *,
     layout_cache: dict[str, Any] | None = None,
-) -> tuple[Any, int]:
+) -> tuple[Any, int, int]:
     from docx.shared import Emu, Pt
 
     p = doc.add_paragraph()
@@ -2948,11 +2948,24 @@ def make_docx_valuation_image_element(
             target_width, indent_left, indent_right = document_valuation_image_layout_emu(
                 doc, section_metrics
             )
-            _content_width, content_height = document_content_box_emu(doc, title_reserve_emu=0)
+            if section_metrics is None:
+                _content_width, content_height = document_content_box_emu(doc, title_reserve_emu=0)
+            else:
+                (
+                    _page_width,
+                    page_height,
+                    _left_margin,
+                    _right_margin,
+                    top_margin,
+                    bottom_margin,
+                ) = section_metrics
+                content_height = max(1, page_height - top_margin - bottom_margin)
             cache["target_width"] = target_width
             cache["indent_left"] = indent_left
             cache["indent_right"] = indent_right
             cache["max_height"] = min(MAX_DRAWING_HEIGHT_EMU, max(1, int(content_height * 0.98)))
+            page_capacity = content_height - int(0.35 * EMU_PER_INCH)
+            cache["page_capacity"] = max(1, int(page_capacity * 0.98))
         target_width = cache["target_width"]
         indent_left = cache["indent_left"]
         indent_right = cache["indent_right"]
@@ -2979,10 +2992,10 @@ def make_docx_valuation_image_element(
                     parent.remove(el)
             png_bytes = prepare_valuation_image_png_fallback(img_bytes)
             p.add_run().add_picture(io.BytesIO(png_bytes), width=Emu(cx), height=Emu(cy))
-        return detach_docx_body_element(p._element), 1
+        return detach_docx_body_element(p._element), 1, cy
     except Exception as exc:
         log_exception("Skipped valuation image", exc)
-        return detach_docx_body_element(p._element), 0
+        return detach_docx_body_element(p._element), 0, 0
 
 
 
@@ -3123,6 +3136,10 @@ def insert_image_grid_pages(
 
     if layout == "valuation_pages":
         layout_cache: dict[str, Any] = {}
+        used_height = 0
+        images_on_page = 0
+        manual_page_limit = max(0, int(images_per_page))
+        image_gap = int(0.08 * EMU_PER_INCH)
 
         def _prep_valuation(source: ImageSource) -> tuple[bytes, int, int]:
             return prepare_valuation_image_bytes(resolve_image_bytes(source))
@@ -3135,15 +3152,27 @@ def insert_image_grid_pages(
             for prepared in prepared_batch:
                 if prepared is None:
                     continue
-                image_elem, count = make_docx_valuation_image_element(
+                image_elem, count, rendered_height = make_docx_valuation_image_element(
                     doc, prepared, section_metrics, layout_cache=layout_cache
                 )
                 if count <= 0:
                     continue
-                if inserted > 0:
+                page_capacity = int(layout_cache.get("page_capacity", MAX_DRAWING_HEIGHT_EMU))
+                exceeds_manual_limit = (
+                    manual_page_limit > 0 and images_on_page >= manual_page_limit
+                )
+                exceeds_height = (
+                    images_on_page > 0
+                    and used_height + image_gap + rendered_height > page_capacity
+                )
+                if inserted > 0 and (exceeds_manual_limit or exceeds_height):
                     insert_elem(make_docx_page_break_element(doc))
+                    used_height = 0
+                    images_on_page = 0
                 insert_elem(image_elem)
                 inserted += count
+                used_height += (image_gap if images_on_page > 0 else 0) + rendered_height
+                images_on_page += 1
             if (batch_start // batch_size) % 2 == 1:
                 gc.collect()
         return inserted, insert_at
@@ -3369,6 +3398,7 @@ def apply_image_sections_docx_api(
     certificate_image_marker_variables: set[str] | None = None,
     images_per_row: int = IMAGES_PER_ROW,
     images_per_page: int = IMAGES_PER_PAGE,
+    valuation_images_per_page: int = 0,
     client_images_per_row: int = CLIENT_DOCS_IMAGES_PER_ROW,
     client_images_per_page: int = CLIENT_DOCS_IMAGES_PER_PAGE,
     output_path: str | None = None,
@@ -3386,7 +3416,7 @@ def apply_image_sections_docx_api(
         valuation_image_marker_variables or set(),
         "valuation_pages",
         1,
-        1,
+        valuation_images_per_page,
         log_label="valuation",
     )
     stats["valuation"] = (
@@ -3397,6 +3427,8 @@ def apply_image_sections_docx_api(
             "valuation",
             valuation_images,
             "valuation_pages",
+            1,
+            valuation_images_per_page,
         )
     )
     valuation_images.clear()
@@ -3619,6 +3651,12 @@ def merge_package(payload: dict[str, Any]) -> bytes | None:
     if client_images_per_row not in (1, 2, 3):
         client_images_per_row = CLIENT_DOCS_IMAGES_PER_ROW
     client_images_per_page = client_images_per_row * client_images_per_row
+    try:
+        valuation_images_per_page = max(
+            0, min(8, int(image_layout.get("valuationImagesPerPage", 0)))
+        )
+    except (TypeError, ValueError):
+        valuation_images_per_page = 0
 
     log(
         f"merge start: assets={len(asset_images)} valuation={len(valuation_images)} "
@@ -3783,6 +3821,7 @@ def merge_package(payload: dict[str, Any]) -> bytes | None:
             certificate_image_marker_variables=certificate_image_marker_variables,
             images_per_row=images_per_row,
             images_per_page=images_per_page,
+            valuation_images_per_page=valuation_images_per_page,
             client_images_per_row=client_images_per_row,
             client_images_per_page=client_images_per_page,
             output_path=output_path,

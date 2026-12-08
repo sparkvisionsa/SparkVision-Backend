@@ -30,6 +30,7 @@ import {
 type MergeImageLayout = {
   imagesPerRow: number;
   imagesPerPage: number;
+  valuationImagesPerPage: number;
   clientImagesPerRow: number;
   clientImagesPerPage: number;
   imageQuality: number;
@@ -122,9 +123,14 @@ function sanitizeImageLayout(value: unknown): MergeImageLayout {
   const imageQuality = Number.isFinite(requestedQuality)
     ? Math.max(70, Math.min(100, requestedQuality))
     : 95;
+  const requestedValuationPerPage = Math.trunc(Number(input.valuationImagesPerPage));
+  const valuationImagesPerPage = Number.isFinite(requestedValuationPerPage)
+    ? Math.max(0, Math.min(8, requestedValuationPerPage))
+    : 0;
   return {
     imagesPerRow: safeImagesPerRow,
     imagesPerPage: safeImagesPerPage,
+    valuationImagesPerPage,
     clientImagesPerRow,
     clientImagesPerPage: clientImagesPerRow * Math.max(2, clientImagesPerRow),
     imageQuality,
@@ -1295,6 +1301,7 @@ export class WordTemplateMergeService {
       imageLayout?: {
         imagesPerRow?: number;
         imagesPerPage?: number;
+        valuationImagesPerPage?: number;
         clientImagesPerRow?: number;
         clientImagesPerPage?: number;
         imageQuality?: number;
@@ -1363,6 +1370,7 @@ export class WordTemplateMergeService {
       assetSources.length + valuationSources.length + clientSources.length + certificateSources.length;
     const imageLayout = sanitizeImageLayout({
       imagesPerRow: reportData.wordAssetImagesPerRow,
+      valuationImagesPerPage: reportData.wordValuationImagesPerPage,
       clientImagesPerRow: reportData.clientDocumentsImagesPerRow,
       imageQuality: reportData.wordImageQuality,
       ...(body.imageLayout ?? {}),

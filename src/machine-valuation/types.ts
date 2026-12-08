@@ -226,8 +226,12 @@ export interface MvProjectReportData {
   clientDocumentsImagesPerRow?: 1 | 2 | 3;
   /** عدد صور الأصول في صف مرفق Word (1..6). */
   wordAssetImagesPerRow?: number;
+  /** 0 = auto by height; otherwise maximum valuation images per Word page. */
+  wordValuationImagesPerPage?: number;
   /** عدد صور الأصول في صف شريحة PowerPoint (1..6). */
   pptxAssetImagesPerRow?: number;
+  /** 0 = auto by height; otherwise maximum valuation images per PowerPoint slide. */
+  pptxValuationImagesPerSlide?: number;
   /** عدد صور مرفقات العميل في صف شريحة PowerPoint (1..6). */
   pptxClientImagesPerRow?: number;
   /** جودة صور Word كنسبة مئوية (60..100). */

@@ -621,7 +621,7 @@ def add_images_to_slide(
     slide_path: str,
     slide_xml: str,
     image_paths: list[str],
-    placement: dict[str, int],
+    placement: dict[str, Any],
     image_sequence_start: int,
     label: str,
 ) -> tuple[int, int]:
@@ -654,13 +654,19 @@ def add_images_to_slide(
         row = index // placement["columns"]
         column = index % placement["columns"]
         cell_x = placement["x"] + (placement["columns"] - 1 - column) * (placement["cx"] + placement["gap"])
-        cell_y = placement["y"] + row * (placement["cy"] + placement["gap"])
+        row_heights = placement.get("rowHeights")
+        if isinstance(row_heights, list) and row < len(row_heights):
+            cell_y = placement["y"] + sum(row_heights[:row]) + row * placement["gap"]
+            cell_height = int(row_heights[row])
+        else:
+            cell_y = placement["y"] + row * (placement["cy"] + placement["gap"])
+            cell_height = placement["cy"]
         image_width, image_height = image_dimensions(data) or (0, 0)
         x, y, cx, cy = contain_rect(
             cell_x,
             cell_y,
             placement["cx"],
-            placement["cy"],
+            cell_height,
             image_width,
             image_height,
         )
@@ -818,6 +824,12 @@ def merge(manifest: dict[str, Any]) -> dict[str, Any]:
             return fallback
     asset_columns = layout_columns("assetImagesPerRow", 3)
     client_columns = layout_columns("clientImagesPerRow", 2)
+    try:
+        valuation_images_per_slide = max(
+            0, min(6, int(image_layout.get("valuationImagesPerSlide", 0)))
+        )
+    except (TypeError, ValueError):
+        valuation_images_per_slide = 0
     excluded_variable_names = normalized_name_set(manifest.get("excludedVariableNames"))
     asset_image_marker_variables = marker_name_set(
         manifest.get("assetImageMarkerVariables"),
@@ -932,11 +944,39 @@ def merge(manifest: dict[str, Any]) -> dict[str, Any]:
         placement = marker_placement(
             target["marker"], slide_size(parts), columns_override=columns, one_per_slide=one_per_slide
         )
+        groups: list[tuple[list[str], dict[str, Any]]] = []
+        if kind == "valuation":
+            current_paths: list[str] = []
+            current_heights: list[int] = []
+            available_height = placement["cy"]
+            for path in valid_paths:
+                dimensions = image_dimensions(Path(path).read_bytes()) or (1, 1)
+                natural_height = max(
+                    1,
+                    min(available_height, int(placement["cx"] * dimensions[1] / max(1, dimensions[0]))),
+                )
+                proposed_height = sum(current_heights) + natural_height + placement["gap"] * len(current_heights)
+                reached_manual_limit = (
+                    valuation_images_per_slide > 0
+                    and len(current_paths) >= valuation_images_per_slide
+                )
+                if current_paths and (reached_manual_limit or proposed_height > available_height):
+                    groups.append((current_paths, {**placement, "perSlide": len(current_paths), "rowHeights": current_heights}))
+                    current_paths = []
+                    current_heights = []
+                current_paths.append(path)
+                current_heights.append(natural_height)
+            if current_paths:
+                groups.append((current_paths, {**placement, "perSlide": len(current_paths), "rowHeights": current_heights}))
+        else:
+            groups = [
+                (valid_paths[start : start + placement["perSlide"]], placement)
+                for start in range(0, len(valid_paths), placement["perSlide"])
+            ]
         last_slide_path = target["slidePath"]
         sequence = 1
-        for chunk_start in range(0, len(valid_paths), placement["perSlide"]):
-            chunk = valid_paths[chunk_start : chunk_start + placement["perSlide"]]
-            if chunk_start == 0:
+        for group_index, (chunk, group_placement) in enumerate(groups):
+            if group_index == 0:
                 current_slide_path = target["slidePath"]
                 current_slide_xml = target["slideXml"]
             else:
@@ -948,7 +988,7 @@ def merge(manifest: dict[str, Any]) -> dict[str, Any]:
                 insert_presentation_slide_after(parts, last_slide_path, number)
                 stats["slidesAdded"] += 1
             inserted, sequence = add_images_to_slide(
-                parts, current_slide_path, current_slide_xml, chunk, placement, sequence, kind
+                parts, current_slide_path, current_slide_xml, chunk, group_placement, sequence, kind
             )
             stats[f"{kind}ImagesInserted"] += inserted
             last_slide_path = current_slide_path

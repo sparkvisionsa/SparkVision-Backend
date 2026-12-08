@@ -1009,6 +1009,10 @@ function sanitizeReportData(raw: unknown): MvProjectReportData {
       const n = Math.trunc(Number(data.wordAssetImagesPerRow));
       return Number.isFinite(n) ? Math.max(1, Math.min(6, n)) : 4;
     })(),
+    wordValuationImagesPerPage: (() => {
+      const n = Math.trunc(Number(data.wordValuationImagesPerPage));
+      return Number.isFinite(n) ? Math.max(0, Math.min(8, n)) : 0;
+    })(),
     wordImageQuality: (() => {
       const n = Math.trunc(Number(data.wordImageQuality));
       return Number.isFinite(n) ? Math.max(60, Math.min(100, n)) : 90;
@@ -1016,6 +1020,10 @@ function sanitizeReportData(raw: unknown): MvProjectReportData {
     pptxAssetImagesPerRow: (() => {
       const n = Math.trunc(Number(data.pptxAssetImagesPerRow));
       return Number.isFinite(n) ? Math.max(1, Math.min(6, n)) : 3;
+    })(),
+    pptxValuationImagesPerSlide: (() => {
+      const n = Math.trunc(Number(data.pptxValuationImagesPerSlide));
+      return Number.isFinite(n) ? Math.max(0, Math.min(6, n)) : 0;
     })(),
     pptxClientImagesPerRow: (() => {
       const n = Math.trunc(Number(data.pptxClientImagesPerRow));
