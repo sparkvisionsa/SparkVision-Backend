@@ -11,6 +11,7 @@ import { DataExtractionHistoryService } from "./data-extraction-history.service"
 import { AttachmentUploadService } from "./attachment-upload.service";
 import { AssetMediaRealtimeService } from "./asset-media-realtime";
 import { NameplateOcrService } from "./nameplate-ocr.service";
+import { AssetVoiceTranscriptionService } from "./asset-voice-transcription.service";
 import { ValuationSettingsService } from "./valuation-settings.service";
 
 @Module({
@@ -27,6 +28,7 @@ import { ValuationSettingsService } from "./valuation-settings.service";
     DataExtractionService,
     DataExtractionHistoryService,
     NameplateOcrService,
+    AssetVoiceTranscriptionService,
     ValuationSettingsService,
   ],
 })

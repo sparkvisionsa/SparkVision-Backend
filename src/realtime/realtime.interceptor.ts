@@ -1,12 +1,16 @@
 import { Injectable, NestInterceptor, ExecutionContext, CallHandler, Logger } from "@nestjs/common";
 import { tap } from "rxjs";
 import type { Request } from "express";
+import { ObjectId } from "mongodb";
 import { resolveRequestContext } from "../server/auth-tracking/context";
+import { getMongoDb } from "../server/mongodb";
+import { MV_PROJECTS_COLLECTION } from "../machine-valuation/collections";
 import { RealtimeService } from "./realtime.service";
 
 /** Header a browser tab sends with its writes, so it can recognise its own echo. */
 export const REALTIME_CLIENT_HEADER = "x-sv-client-id";
 const CLIENT_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const PROJECT_IN_PATH = /\/projects\/([a-f\d]{24})(?:\/|$)/i;
 
 /**
  * What part of a resource a write touched, taken from its path only:
@@ -21,6 +25,23 @@ export function realtimeScope(path: string, resource: string): string {
     return segments[2] ?? "project";
   }
   return segments[0] ?? resource;
+}
+
+/** `companyId` of a project returned by a write (`{...project}` or `{ project }`). */
+export function companyIdOfResponse(value: unknown): string | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as { companyId?: unknown; project?: { companyId?: unknown } | null };
+  const raw = row.companyId ?? row.project?.companyId;
+  const id = raw == null ? "" : String(raw);
+  return /^[a-f\d]{24}$/i.test(id) ? id : null;
+}
+
+/** The company that owns a project, read before the write (a permanent delete removes the record). */
+async function projectCompanyId(projectId: string): Promise<string | null> {
+  const db = await getMongoDb();
+  const project = await db.collection(MV_PROJECTS_COLLECTION)
+    .findOne({ _id: new ObjectId(projectId) }, { projection: { companyId: 1 } });
+  return project?.companyId ? String(project.companyId) : null;
 }
 
 @Injectable()
@@ -40,12 +61,22 @@ export class RealtimeInterceptor implements NestInterceptor {
     if (/\/(?:word|pptx)-template\/merge$/.test(path)) return next.handle();
     const header = req.headers[REALTIME_CLIENT_HEADER];
     const origin = typeof header === "string" && CLIENT_ID.test(header) ? header : undefined;
-    return next.handle().pipe(tap(() => {
+    const projectId = PROJECT_IN_PATH.exec(path)?.[1];
+    // The project's own company hears every write to it, whoever made it: a super
+    // admin works across companies, so their active company is not always the owner.
+    const ownerCompany = resource === "mv" && projectId
+      ? projectCompanyId(projectId).catch(() => null)
+      : Promise.resolve(null);
+    return next.handle().pipe(tap((value: unknown) => {
       // Invalidations carry no records, only a hint to refetch through authorized APIs.
-      void resolveRequestContext(req).then(actor => {
+      void Promise.all([resolveRequestContext(req), ownerCompany]).then(([actor, owner]) => {
         if (!actor.user || actor.isUserBlocked || actor.isIdentityBlocked) return;
-        this.realtime.resourceChanged(actor.company ? String(actor.company._id) : null, String(actor.user._id), resource,
-          /\/projects\/([a-f\d]{24})(?:\/|$)/i.exec(path)?.[1],
+        const companies = [
+          actor.company ? String(actor.company._id) : null,
+          owner,
+          resource === "mv" ? companyIdOfResponse(value) : null,
+        ];
+        this.realtime.resourceChanged(companies, String(actor.user._id), resource, projectId,
           { scope: realtimeScope(path, resource), method: req.method, origin, actorId: String(actor.user._id) });
       }).catch(() => this.logger.warn("Could not publish resource invalidation"));
     }));

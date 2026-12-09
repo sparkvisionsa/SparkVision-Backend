@@ -1,8 +1,9 @@
-import { Injectable, Logger, ServiceUnavailableException } from "@nestjs/common";
+import { Injectable, Logger, OnModuleDestroy, ServiceUnavailableException, BadRequestException } from "@nestjs/common";
 import { GoogleGenerativeAI, SchemaType, type ResponseSchema } from "@google/generative-ai";
 import sharp from "sharp";
 import Tesseract = require("tesseract.js");
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { DATA_EXTRACTION_DEFAULT_MODEL } from "./data-extraction.service";
 
 /** حقول لوحة البيانات المدعومة — المفاتيح نفسها المستخدمة في جدول المواصفات بصفحة «تقييم الأصول». */
@@ -33,6 +34,15 @@ export interface NameplateOcrResult {
   text: string;
 }
 
+/** النموذج الاحتياطي عند فشل النموذج الأساسي (مهلة، ازدحام، ردّ مقطوع) قبل اللجوء إلى OCR المحلي. */
+export const NAMEPLATE_DEFAULT_FALLBACK_MODEL = "gemini-3.7-flash";
+
+/** أقصى ضلع لصورة اللوحة المرسلة للنموذج: النموذج يعيد تحجيم الصور الأكبر داخليًا، فالأكبر يبطئ الرفع فقط. */
+const AI_IMAGE_EDGE = 2048;
+/** OCR المحلي يحتاج دقة أعلى قليلًا للأحرف الصغيرة. */
+const OCR_IMAGE_EDGE = 2400;
+const OCR_WORKER_IDLE_MS = 3 * 60_000;
+
 const NAMEPLATE_SCHEMA: ResponseSchema = {
   type: SchemaType.OBJECT,
   properties: {
@@ -60,21 +70,23 @@ const NAMEPLATE_SCHEMA: ResponseSchema = {
 };
 
 const NAMEPLATE_PROMPT = [
-  "You read equipment nameplates (rating plates / data plates) for an asset valuation report.",
-  "Transcribe exactly what is printed. Never guess or invent values; leave a field empty when it is not printed.",
+  "You read equipment nameplates (rating plates / data plates / VIN plates) for an asset valuation report.",
+  "The photo may be angled, worn, dirty, embossed, stamped, reflective or partly covered. Read it carefully, character by character.",
+  "Transcribe exactly what is printed. Never guess or invent values; leave a field empty when it is not printed or not legible.",
+  "Distinguish look-alike characters by context (0/O, 1/I/l, 5/S, 8/B, 2/Z) — serial and model codes are usually upper-case letters and digits.",
   "Fields:",
-  "- maker: manufacturer / brand name.",
-  "- model: model or type designation (Model, Type, Typ, M/N).",
-  "- serial: serial number (S/N, Serial No., No., Fabr.-Nr.).",
-  "- year: year of manufacture as 4 digits only (Year, Date, MFG, Baujahr). Use the year part of a printed date.",
-  "- power: rated power / capacity with its unit (kW, HP, kVA, A, t, L/min, bar…). Combine several ratings with ' · '.",
-  "- volt: rated voltage / phase / frequency with units (e.g. 380V 3Ph 60Hz).",
-  "- weight: weight with unit.",
+  "- maker: manufacturer / brand name as printed (not the distributor or the certification body).",
+  "- model: model or type designation (Model, Type, Typ, M/N, Model No.). Not the part / product code.",
+  "- serial: serial number (S/N, Serial No., No., Fabr.-Nr., Machine No., VIN, Chassis No.). Not the part / product code.",
+  "- year: year of manufacture as 4 digits only (Year, Date, MFG, Built, Baujahr, Prod. date). Use the year part of a printed date. Leave empty if no manufacturing year/date is printed.",
+  "- power: rated power or capacity with its unit (kW, HP, PS, kVA, tons, kg lifting capacity, m³/h, L/min, bar…). Do NOT put current (A) here. When the plate lists several ratings (e.g. per voltage/frequency row), give the main one first then the others joined with ' · '.",
+  "- volt: rated voltage with phase / frequency when printed (e.g. 380V 3Ph 60Hz). Several rows joined with ' · '.",
+  "- weight: weight / mass with unit.",
   "- dims: dimensions with unit.",
-  "- origin: country of manufacture (Made in …), written in Arabic when the country is clear.",
-  "- extra: every other labelled value on the plate as {label, value}, label in Arabic when you can translate it.",
+  "- origin: country of manufacture (Made in …, Country of origin), written in Arabic when the country is clear.",
+  "- extra: every other labelled value on the plate as {label, value}: rated current (A), frequency, speed (rpm), capacity, pressure, IP rating, insulation class, duty, part / product code, standards… Label in Arabic when you can translate it, value exactly as printed.",
   "- text: the full plate text line by line, as printed.",
-  "Set isNameplate=false when the picture is not a nameplate/data plate (keep text empty then).",
+  "Set isNameplate=false only when the picture clearly is not a nameplate/data plate (keep text empty then).",
   "Keep digits as Western digits (0-9) and keep units as printed.",
 ].join("\n");
 
@@ -85,9 +97,11 @@ const clean = (value: unknown, max = 160) =>
     .trim()
     .slice(0, max);
 
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
 /** يقرأ لوحة بيانات أصل من صورتها: نموذج رؤية (Gemini) عند توفر المفتاح، وإلا OCR محلي مع استنتاج الحقول. */
 @Injectable()
-export class NameplateOcrService {
+export class NameplateOcrService implements OnModuleDestroy {
   private readonly logger = new Logger(NameplateOcrService.name);
   private readonly apiKey =
     process.env.MV_NAMEPLATE_AI_KEY?.trim() ||
@@ -98,39 +112,86 @@ export class NameplateOcrService {
     process.env.MV_NAMEPLATE_AI_MODEL?.trim() ||
     process.env.MV_DATA_EXTRACTION_AI_MODEL?.trim() ||
     DATA_EXTRACTION_DEFAULT_MODEL;
+  private readonly fallbackModelName =
+    process.env.MV_NAMEPLATE_AI_FALLBACK_MODEL?.trim() || NAMEPLATE_DEFAULT_FALLBACK_MODEL;
+  private readonly aiTimeoutMs = Math.max(10_000, Number(process.env.MV_NAMEPLATE_AI_TIMEOUT_MS) || 30_000);
+
+  /** قراءة الصورة نفسها مرتين في وقت واحد (نقرتان، تبويبان) تشترك في طلب واحد. */
+  private readonly inFlight = new Map<string, Promise<NameplateOcrResult & { isNameplate: boolean }>>();
+  /** عامل OCR محلي يبقى جاهزًا بين الطلبات بدل تحميل نماذج اللغة في كل قراءة. */
+  private ocrWorker: Promise<Tesseract.Worker> | null = null;
+  private ocrIdleTimer: NodeJS.Timeout | null = null;
 
   async read(image: Buffer): Promise<NameplateOcrResult & { isNameplate: boolean }> {
-    const prepared = await sharp(image, { failOn: "none" })
-      .rotate()
-      .resize({ width: 2400, height: 2400, fit: "inside", withoutEnlargement: true })
-      .jpeg({ quality: 90, chromaSubsampling: "4:4:4" })
-      .toBuffer();
-    if (this.apiKey) {
-      try {
-        return await this.readWithAi(prepared);
-      } catch (error) {
-        this.logger.warn(`nameplate AI read failed, falling back to OCR: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    return this.readWithOcr(prepared);
+    const id = createHash("sha1").update(image).digest("hex");
+    const pending = this.inFlight.get(id);
+    if (pending) return pending;
+    const task = this.readOnce(image).finally(() => this.inFlight.delete(id));
+    this.inFlight.set(id, task);
+    return task;
   }
 
-  private async readWithAi(image: Buffer) {
+  async onModuleDestroy() {
+    await this.releaseOcrWorker();
+  }
+
+  private async readOnce(image: Buffer): Promise<NameplateOcrResult & { isNameplate: boolean }> {
+    const started = Date.now();
+    let source: sharp.Sharp;
+    try {
+      source = sharp(image, { failOn: "none" }).rotate();
+      await source.metadata();
+    } catch {
+      throw new BadRequestException("ملف صورة اللوحة غير صالح.");
+    }
+    if (this.apiKey) {
+      const prepared = await source
+        .clone()
+        .resize({ width: AI_IMAGE_EDGE, height: AI_IMAGE_EDGE, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 90, chromaSubsampling: "4:4:4", mozjpeg: true })
+        .toBuffer();
+      const models = Array.from(new Set([this.modelName, this.fallbackModelName].filter(Boolean)));
+      for (const modelName of models) {
+        try {
+          const result = await this.readWithAi(prepared, modelName);
+          this.logger.log(`nameplate read by ${modelName} in ${Date.now() - started}ms`);
+          return result;
+        } catch (error) {
+          this.logger.warn(`nameplate AI read with ${modelName} failed: ${errorText(error)}`);
+        }
+      }
+    }
+    const prepared = await source
+      .clone()
+      .resize({ width: OCR_IMAGE_EDGE, height: OCR_IMAGE_EDGE, fit: "inside", withoutEnlargement: true })
+      .grayscale()
+      .normalize()
+      .sharpen()
+      .png()
+      .toBuffer();
+    const result = await this.readWithOcr(prepared);
+    this.logger.log(`nameplate read by local OCR in ${Date.now() - started}ms`);
+    return result;
+  }
+
+  private async readWithAi(image: Buffer, modelName: string) {
     const model = new GoogleGenerativeAI(this.apiKey).getGenerativeModel({
-      model: this.modelName,
+      model: modelName,
       generationConfig: {
         responseMimeType: "application/json",
         responseSchema: NAMEPLATE_SCHEMA,
-        ...(/^models\/gemini-[3-9]|^gemini-[3-9]/.test(this.modelName)
+        ...(/^models\/gemini-[3-9]|^gemini-[3-9]/.test(modelName)
           ? { thinkingConfig: { thinkingLevel: "low" } }
           : { temperature: 0 }),
-        maxOutputTokens: 4096,
+        maxOutputTokens: 8192,
       },
     } as Parameters<GoogleGenerativeAI["getGenerativeModel"]>[0]);
     const result = await model.generateContent(
       [NAMEPLATE_PROMPT, { inlineData: { data: image.toString("base64"), mimeType: "image/jpeg" } }],
-      { timeout: 45_000 },
+      { timeout: this.aiTimeoutMs },
     );
+    const finish = result.response.candidates?.[0]?.finishReason;
+    if (finish && finish !== "STOP") throw new Error(`incomplete response (${finish})`);
     const raw = JSON.parse(result.response.text()) as Record<string, unknown>;
     const fields: NameplateOcrField[] = [];
     for (const key of NAMEPLATE_FIELD_KEYS) {
@@ -151,26 +212,52 @@ export class NameplateOcrService {
     };
   }
 
-  private async readWithOcr(image: Buffer) {
-    let worker: Tesseract.Worker | null = null;
-    try {
-      worker = await Tesseract.createWorker(["eng", "ara"], Tesseract.OEM.LSTM_ONLY, {
-        langPath: path.resolve(process.cwd(), "assets/ocr"),
-        cachePath: path.resolve(process.cwd(), "assets/ocr"),
-        cacheMethod: "readOnly",
-        gzip: false,
-        logger: () => undefined,
-        errorHandler: () => undefined,
+  private getOcrWorker(): Promise<Tesseract.Worker> {
+    if (!this.ocrWorker) {
+      this.ocrWorker = (async () => {
+        const worker = await Tesseract.createWorker(["eng", "ara"], Tesseract.OEM.LSTM_ONLY, {
+          langPath: path.resolve(process.cwd(), "assets/ocr"),
+          cachePath: path.resolve(process.cwd(), "assets/ocr"),
+          cacheMethod: "readOnly",
+          gzip: false,
+          logger: () => undefined,
+          errorHandler: () => undefined,
+        });
+        await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.AUTO, preserve_interword_spaces: "1" });
+        return worker;
+      })();
+      this.ocrWorker.catch(() => {
+        this.ocrWorker = null;
       });
-      await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.AUTO, preserve_interword_spaces: "1" });
-      const prepared = await sharp(image).grayscale().normalize().sharpen().toBuffer();
-      const text = (await worker.recognize(prepared)).data.text.replace(/[ \t]+/g, " ").trim();
+    }
+    return this.ocrWorker;
+  }
+
+  private scheduleOcrRelease() {
+    if (this.ocrIdleTimer) clearTimeout(this.ocrIdleTimer);
+    this.ocrIdleTimer = setTimeout(() => void this.releaseOcrWorker(), OCR_WORKER_IDLE_MS);
+    this.ocrIdleTimer.unref?.();
+  }
+
+  private async releaseOcrWorker() {
+    if (this.ocrIdleTimer) clearTimeout(this.ocrIdleTimer);
+    this.ocrIdleTimer = null;
+    const pending = this.ocrWorker;
+    this.ocrWorker = null;
+    if (pending) await pending.then((worker) => worker.terminate()).catch(() => undefined);
+  }
+
+  private async readWithOcr(image: Buffer) {
+    try {
+      const worker = await this.getOcrWorker();
+      const text = (await worker.recognize(image)).data.text.replace(/[ \t]+/g, " ").trim();
       return { engine: "ocr" as const, isNameplate: text.length > 0, ...parseNameplateText(text), text: text.slice(0, 4000) };
     } catch (error) {
-      this.logger.error(`nameplate OCR failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.logger.error(`nameplate OCR failed: ${errorText(error)}`);
+      await this.releaseOcrWorker();
       throw new ServiceUnavailableException("تعذّرت قراءة صورة اللوحة حاليًا.");
     } finally {
-      await worker?.terminate().catch(() => undefined);
+      if (this.ocrWorker) this.scheduleOcrRelease();
     }
   }
 }

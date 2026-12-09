@@ -42,6 +42,7 @@ import { MV_INSPECTOR_FILE_MAX_BYTES } from "./inspector-files.constants";
 import { decodeUploadFilename } from "./sheet-rows.util";
 import type { MvAccessContext, MvSpreadsheetMeta, PicAssetPatch } from "./types";
 import { NameplateOcrService } from "./nameplate-ocr.service";
+import { AssetVoiceTranscriptionService, VOICE_TRANSCRIBE_MAX_BYTES } from "./asset-voice-transcription.service";
 import { ValuationSettingsService } from "./valuation-settings.service";
 import {
   applyContextCookies,
@@ -101,6 +102,21 @@ function extractionTargets(value: unknown): { labels: string[]; dateLabels: stri
   }
 }
 
+/** يفك حقل base64 (أو ‎data:‎ URL) في جسم الطلب مع حد للحجم؛ ‎null‎ إن لم يُرسل. */
+function decodeBase64Body(
+  value: unknown,
+  maxBytes: number,
+  tooBigMessage: string,
+): { buffer: Buffer; mimeType: string | null } | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const match = value.match(/^data:([^;,]+)?(?:;[^,]*)?,/);
+  const payload = match ? value.slice(match[0].length) : value;
+  if (Math.floor((payload.length * 3) / 4) > maxBytes) throw new BadRequestException(tooBigMessage);
+  const buffer = Buffer.from(payload, "base64");
+  if (!buffer.length) throw new BadRequestException("الملف المرسل فارغ أو غير صالح.");
+  return { buffer, mimeType: match?.[1] ?? null };
+}
+
 @Controller("mv")
 export class MachineValuationController {
   constructor(
@@ -114,6 +130,7 @@ export class MachineValuationController {
     private readonly extractionHistory: DataExtractionHistoryService,
     private readonly nameplateOcr: NameplateOcrService,
     private readonly valuationSettings: ValuationSettingsService,
+    private readonly voiceTranscription: AssetVoiceTranscriptionService,
   ) {}
 
   private publishRealtime(projectId: string, type: MvRealtimeEventType, reason: string) {
@@ -752,13 +769,44 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("pid") pid: string,
     @Param("sid") sid: string,
-    @Body() body: { key?: unknown },
+    @Body() body: { key?: unknown; image?: unknown },
   ) {
     const context = await resolveRequestContext(req);
     applyContextCookies(res, context);
-    const image = await this.mvService.loadAssetNameplateImage(pid, sid, toMvAccess(context), body?.key);
+    const provided = decodeBase64Body(body?.image, 16 * 1024 * 1024, "صورة اللوحة كبيرة جدًا للقراءة.");
+    const image = await this.mvService.loadAssetNameplateImage(pid, sid, toMvAccess(context), body?.key, provided?.buffer);
     const result = await this.nameplateOcr.read(image.buffer);
     return { key: image.key, at: new Date().toISOString(), ...result };
+  }
+
+  /**
+   * تحويل ملاحظة صوتية للأصل إلى نص (صفحة «تقييم الأصول»، بطاقة «الملاحظة الصوتية»).
+   * ‎`key`‎ لمقطع محفوظ في ملاحظات الأصل، أو ‎`audio`‎ (base64) لمقطع سُجّل أو أُرفق في المتصفح ولم يُرفع.
+   */
+  @Post("projects/:pid/subprojects/:sid/voice-transcribe")
+  async transcribeAssetVoiceNote(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("pid") pid: string,
+    @Param("sid") sid: string,
+    @Body() body: { key?: unknown; audio?: unknown; mimeType?: unknown },
+  ) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    const access = toMvAccess(context);
+    const key = typeof body?.key === "string" ? body.key.trim().slice(0, 2048) : "";
+    const uploaded = decodeBase64Body(body?.audio, VOICE_TRANSCRIBE_MAX_BYTES, "المقطع الصوتي كبير جدًا للتحويل إلى نص.");
+    let audio: { buffer: Buffer; mimeType: string | null };
+    if (uploaded) {
+      // مقطع محلي: يكفي التحقق من صلاحية الوصول إلى الأصل
+      await this.mvService.getSubProject(pid, sid, access);
+      const declared = typeof body?.mimeType === "string" ? body.mimeType : uploaded.mimeType;
+      audio = { buffer: uploaded.buffer, mimeType: declared };
+    } else {
+      audio = await this.mvService.loadAssetVoiceNote(pid, sid, access, key, VOICE_TRANSCRIBE_MAX_BYTES);
+    }
+    const result = await this.voiceTranscription.transcribe(audio.buffer, audio.mimeType);
+    return { key, at: new Date().toISOString(), ...result };
   }
 
   @Delete("projects/:pid/subprojects/:sid")

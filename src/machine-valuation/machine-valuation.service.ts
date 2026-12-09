@@ -9022,26 +9022,32 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
    * يحمّل صورة لوحة البيانات لأصل لقراءتها آليًا. يُقبل الطلب فقط إذا كانت الصورة
    * هي المعيّنة «صورة لوحة البيانات» للأصل (‎valuation.media.plate‎) وضمن صوره.
    */
+  /**
+   * صورة لوحة البيانات لقراءتها. تكفي أن تكون من صور الأصل نفسه (لا يُشترط أن يكون تعيينها كلوحة قد حُفظ بعد)
+   * فتبدأ القراءة مع حفظ التعيين لا بعده. ‎`provided`‎: نسخة مصغّرة جهّزها المتصفح من الصورة المعروضة،
+   * تُغني عن تنزيل الأصل الكامل من التخزين.
+   */
   async loadAssetNameplateImage(
     projectId: string,
     subId: string,
     ctx: MvAccessContext,
     key: unknown,
+    provided?: Buffer | null,
   ): Promise<{ key: string; buffer: Buffer }> {
     const wanted = typeof key === "string" ? key.trim() : "";
     if (!wanted) throw new BadRequestException("حدد صورة لوحة البيانات أولًا.");
     const row = await this.getSubProject(projectId, subId, ctx);
     const pic = (row as { picAsset?: { images?: unknown[]; valuation?: unknown } | null }).picAsset;
     if (!pic) throw new NotFoundException("الأصل غير موجود.");
-    const media = (pic.valuation as { media?: { plate?: unknown } } | null | undefined)?.media;
-    if (!media || media.plate !== wanted) {
-      throw new BadRequestException("الصورة المطلوبة ليست صورة لوحة البيانات المعيّنة لهذا الأصل.");
-    }
     const image = (pic.images ?? []).find((item) => {
       const im = item as { fileId?: string; _id?: string; url?: string };
       return (im.fileId || im._id || im.url) === wanted;
     }) as { fileId?: string; url?: string } | undefined;
     if (!image) throw new BadRequestException("صورة لوحة البيانات لم تعد ضمن صور الأصل.");
+    if (provided && provided.length > 0) {
+      if (provided.length > 12 * 1024 * 1024) throw new BadRequestException("صورة اللوحة كبيرة جدًا للقراءة.");
+      return { key: wanted, buffer: provided };
+    }
     const MAX = 25 * 1024 * 1024;
     if (image.fileId) {
       const download = await this.getProjectFileDownload(projectId, image.fileId, ctx);
@@ -9061,6 +9067,47 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     const buffer = Buffer.from(await response.arrayBuffer());
     if (buffer.length > MAX) throw new BadRequestException("صورة اللوحة كبيرة جدًا للقراءة.");
     return { key: wanted, buffer };
+  }
+
+  /** ملف ملاحظة صوتية من ملاحظات الأصل (المفتاح: ‎fileId‎ أو ‎_id‎ أو الرابط كما تعرضه الواجهة). */
+  async loadAssetVoiceNote(
+    projectId: string,
+    subId: string,
+    ctx: MvAccessContext,
+    key: unknown,
+    maxBytes: number,
+  ): Promise<{ key: string; buffer: Buffer; mimeType: string | null }> {
+    const wanted = typeof key === "string" ? key.trim() : "";
+    if (!wanted) throw new BadRequestException("حدد المقطع الصوتي أولًا.");
+    const row = await this.getSubProject(projectId, subId, ctx);
+    const pic = (row as { picAsset?: { voiceNotes?: unknown[] } | null }).picAsset;
+    if (!pic) throw new NotFoundException("الأصل غير موجود.");
+    const note = (pic.voiceNotes ?? []).find((item) => {
+      const v = item as { fileId?: string; _id?: string; url?: string };
+      return v.fileId === wanted || (!v.fileId && (v._id || v.url) === wanted);
+    }) as { fileId?: string; url?: string } | undefined;
+    if (!note) throw new BadRequestException("المقطع الصوتي لم يعد ضمن ملاحظات الأصل.");
+    const tooBig = () => new BadRequestException("المقطع الصوتي كبير جدًا للتحويل إلى نص.");
+    if (note.fileId) {
+      const download = await this.getProjectFileDownload(projectId, note.fileId, ctx);
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of download.stream as AsyncIterable<Buffer | Uint8Array>) {
+        size += chunk.length;
+        if (size > maxBytes) throw tooBig();
+        chunks.push(Buffer.from(chunk));
+      }
+      return { key: wanted, buffer: Buffer.concat(chunks), mimeType: download.file.mimeType || null };
+    }
+    const url = String(note.url ?? "");
+    if (!/^https?:\/\//i.test(url)) throw new BadRequestException("رابط المقطع الصوتي غير صالح.");
+    const response = await fetch(url, { signal: AbortSignal.timeout(45_000) });
+    if (!response.ok) throw new BadRequestException("تعذّر تحميل المقطع الصوتي.");
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) throw tooBig();
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > maxBytes) throw tooBig();
+    return { key: wanted, buffer, mimeType: response.headers.get("content-type") };
   }
 
   async getSubProject(projectId: string, subId: string, ctx: MvAccessContext) {

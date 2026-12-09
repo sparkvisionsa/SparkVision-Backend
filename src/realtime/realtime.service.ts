@@ -112,12 +112,18 @@ export class RealtimeService implements OnModuleDestroy {
    * `meta` describes the write without carrying any record: which part changed
    * (`scope`), how (`method`), and which browser tab sent it (`origin`), so that
    * tab can tell its own echo from somebody else's change.
+   *
+   * `companyIds` may name several companies: a super admin's write reaches both
+   * the company they are working in and the company that owns the project.
    */
   resourceChanged(
-    companyId: string | null, userId: string, resource: string, projectId?: string,
+    companyIds: string | null | readonly (string | null | undefined)[], userId: string, resource: string, projectId?: string,
     meta: { scope?: string; method?: string; origin?: string; actorId?: string } = {},
   ) {
-    const rooms = companyId ? [`company:${companyId}`, "system:admins"] : [`user:${userId}:personal`, "system:admins"];
+    const companies = [...new Set((Array.isArray(companyIds) ? companyIds : [companyIds]).filter((id): id is string => Boolean(id)))];
+    const rooms = companies.length
+      ? [...companies.map(id => `company:${id}`), "system:admins"]
+      : [`user:${userId}:personal`, "system:admins"];
     this.io?.to(rooms).emit("resource:changed", {
       resource, projectId, scope: meta.scope, method: meta.method, origin: meta.origin,
       actorId: meta.actorId, at: new Date().toISOString(),
