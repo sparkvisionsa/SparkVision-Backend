@@ -6776,6 +6776,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     reportTypeRaw?: string | null,
     locationsRaw?: unknown,
     contactsRaw?: unknown,
+    reportDataRaw?: unknown,
   ) {
     const n = name?.trim();
     if (!n) throw new BadRequestException("Project name is required");
@@ -6876,9 +6877,23 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const initialReportData: MvProjectReportData = referenceNumber
+    // نموذج بيانات التقرير المختار عند الإنشاء يُحفظ في الطلب نفسه (بدل PATCH ثانٍ يؤخر فتح المشروع).
+    // الرقم المرجعي يبقى ما حجزه الخادم.
+    let initialReportData: MvProjectReportData = referenceNumber
       ? { reportReference: referenceNumber }
       : {};
+    if (reportDataRaw && typeof reportDataRaw === "object" && !Array.isArray(reportDataRaw)) {
+      try {
+        initialReportData = sanitizeReportData({
+          ...(reportDataRaw as Record<string, unknown>),
+          reportReference: referenceNumber ?? "",
+        });
+      } catch (err) {
+        this.logger.warn(
+          `createProject: initial report data ignored: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     const doc: Omit<MvProjectDoc, "_id"> = {
       name: n,
@@ -6898,11 +6913,35 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       ...(uid ? { userId: uid } : {}),
     };
     const { insertedId } = await db.collection(MV_PROJECTS_COLLECTION).insertOne(doc);
-    const subfolderNames = DEFAULT_PROJECT_SUBFOLDERS.filter(
-      (name) => name !== DEFAULT_PHOTOS_SUBFOLDER_NAME,
+    // مشروع جديد تمامًا: لا مجلدات سابقة، فتُدرج المجلدات الافتراضية ومجلد صور المعاينة مباشرة وبالتوازي
+    // (بدل بحث ثم إدراج لكل منهما على التوالي).
+    const subfolderNames = Array.from(
+      new Set(
+        DEFAULT_PROJECT_SUBFOLDERS.filter((name) => name !== DEFAULT_PHOTOS_SUBFOLDER_NAME)
+          .map((name) => normalizeSubProjectName(name))
+          .filter(Boolean),
+      ),
     );
-    await this.upsertSubProjects(db, insertedId, [...subfolderNames] as string[]);
-    await this.ensureInspectionPhotosItemInItems(db, insertedId);
+    await Promise.all([
+      subfolderNames.length
+        ? db.collection<MvSubProjectDoc>(MV_SUBPROJECTS_COLLECTION).insertMany(
+            subfolderNames.map((name) => ({
+              projectId: insertedId,
+              parent: null,
+              name,
+              createdAt: now,
+              updatedAt: now,
+            })),
+          )
+        : null,
+      db.collection<MvItemDoc>(MV_ITEMS_COLLECTION).insertOne({
+        projectId: insertedId,
+        parent: null,
+        name: DEFAULT_PHOTOS_SUBFOLDER_NAME,
+        createdAt: now,
+        updatedAt: now,
+      } as never),
+    ]);
     return {
       _id: insertedId.toString(),
       name: n,

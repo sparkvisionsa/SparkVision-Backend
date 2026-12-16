@@ -7,6 +7,30 @@ import { canAccessTicket, idSchema, type SupportActor, type SupportTicket } from
 import { getMongoDb } from "../server/mongodb";
 import { ObjectId } from "mongodb";
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function hostnameOf(hostHeader: string): string {
+  try { return new URL(`http://${hostHeader}`).hostname; } catch { return ""; }
+}
+
+/**
+ * Who may open a realtime connection:
+ * - no Origin header (server-side clients), or the backend's own origin;
+ * - an origin listed in CORS_ORIGINS;
+ * - during local development only: any loopback origin (localhost / 127.0.0.1,
+ *   any port), and only when the backend itself was reached on a loopback
+ *   host. A deployed server is reached through its public name, so this never
+ *   widens what production accepts.
+ */
+export function isAllowedRealtimeOrigin(origin: string | undefined, host: string | undefined, origins: readonly string[]): boolean {
+  if (!origin) return true;
+  if (origins.includes(origin)) return true;
+  let parsed: URL;
+  try { parsed = new URL(origin); } catch { return false; }
+  if (host && parsed.host === host) return true;
+  return Boolean(host) && LOOPBACK_HOSTS.has(hostnameOf(host!)) && LOOPBACK_HOSTS.has(parsed.hostname);
+}
+
 @Injectable()
 export class RealtimeService implements OnModuleDestroy {
   private io?: Server;
@@ -14,18 +38,24 @@ export class RealtimeService implements OnModuleDestroy {
   constructor(private readonly auth: SupportAuthService) {}
 
   attach(server: HttpServer) {
-    const origins = (process.env.CORS_ORIGINS ?? process.env.FRONTEND_ORIGIN ?? "http://localhost:3000").split(",").map(x => x.trim());
+    const origins = (process.env.CORS_ORIGINS ?? process.env.FRONTEND_ORIGIN ?? "http://localhost:3000").split(",").map(x => x.trim()).filter(Boolean);
     this.io = new Server(server, {
       path: "/api/realtime/socket.io", addTrailingSlash: false, maxHttpBufferSize: 16_384,
-      cors: { origin: origins, credentials: true },
+      // The origin check runs in `allowRequest` for every transport; the CORS
+      // headers then only need to echo an origin that already passed it.
+      cors: { origin: true, credentials: true },
       // Also protect WebSocket handshakes, which do not enforce CORS themselves.
       allowRequest: (req, done) => {
-        const origin = req.headers.origin;
-        const host = req.headers.host;
-        let sameOrigin = false;
-        try { sameOrigin = Boolean(origin && new URL(origin).host === host); } catch { /* invalid origin */ }
-        done(null, !origin || sameOrigin || origins.includes(origin));
+        done(null, isAllowedRealtimeOrigin(req.headers.origin, req.headers.host, origins));
       },
+      // A held long-poll must end before common proxy timeouts (Next dev rewrites,
+      // load balancers ≈ 30 s), otherwise the proxy cuts it and the client logs
+      // "xhr poll error" and reconnects.
+      pingInterval: 20_000,
+      pingTimeout: 20_000,
+      // Lets a client that dropped briefly (backend restart excluded) resume its
+      // rooms instead of rejoining and refetching everything.
+      connectionStateRecovery: { maxDisconnectionDuration: 60_000, skipMiddlewares: false },
     });
     this.io.use(async (socket, next) => {
       try { socket.data.actor = await this.auth.resolve(socket.request as Request); next(); }

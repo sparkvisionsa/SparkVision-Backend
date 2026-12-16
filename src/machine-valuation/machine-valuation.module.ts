@@ -13,6 +13,7 @@ import { AssetMediaRealtimeService } from "./asset-media-realtime";
 import { NameplateOcrService } from "./nameplate-ocr.service";
 import { AssetVoiceTranscriptionService } from "./asset-voice-transcription.service";
 import { ValuationSettingsService } from "./valuation-settings.service";
+import { ValuationTypeSuggestService } from "./valuation-type-suggest.service";
 
 @Module({
   controllers: [MachineValuationController],
@@ -30,6 +31,7 @@ import { ValuationSettingsService } from "./valuation-settings.service";
     NameplateOcrService,
     AssetVoiceTranscriptionService,
     ValuationSettingsService,
+    ValuationTypeSuggestService,
   ],
 })
 export class MachineValuationModule {}

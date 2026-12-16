@@ -44,6 +44,7 @@ import type { MvAccessContext, MvSpreadsheetMeta, PicAssetPatch } from "./types"
 import { NameplateOcrService } from "./nameplate-ocr.service";
 import { AssetVoiceTranscriptionService, VOICE_TRANSCRIBE_MAX_BYTES } from "./asset-voice-transcription.service";
 import { ValuationSettingsService } from "./valuation-settings.service";
+import { ValuationTypeSuggestService } from "./valuation-type-suggest.service";
 import {
   applyContextCookies,
   resolveRequestContext,
@@ -130,6 +131,7 @@ export class MachineValuationController {
     private readonly extractionHistory: DataExtractionHistoryService,
     private readonly nameplateOcr: NameplateOcrService,
     private readonly valuationSettings: ValuationSettingsService,
+    private readonly typeSuggest: ValuationTypeSuggestService,
     private readonly voiceTranscription: AssetVoiceTranscriptionService,
   ) {}
 
@@ -152,6 +154,24 @@ export class MachineValuationController {
     const context = await resolveRequestContext(req);
     applyContextCookies(res, context);
     return this.valuationSettings.save(toMvAccess(context), body);
+  }
+
+  /** أشهر 3 أنواع أصول لفئة جديدة (بالذكاء الاصطناعي) + أقرب قالب أعمدة. */
+  @Post("valuation-settings/suggest-types")
+  async suggestValuationTypes(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Body() body: unknown) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    res.setHeader("Cache-Control", "private, no-store");
+    return this.typeSuggest.suggest(toMvAccess(context), body);
+  }
+
+  /** أشهر 5 فئات غير موجودة لدى المستخدم، وفي كل منها أشهر 5 أنواع (بالذكاء الاصطناعي). */
+  @Post("valuation-settings/suggest-categories")
+  async suggestValuationCategories(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Body() body: unknown) {
+    const context = await resolveRequestContext(req);
+    applyContextCookies(res, context);
+    res.setHeader("Cache-Control", "private, no-store");
+    return this.typeSuggest.suggestCategories(toMvAccess(context), body);
   }
 
   @Delete("valuation-settings")
@@ -358,6 +378,8 @@ export class MachineValuationController {
       reportType?: string;
       locations?: unknown[];
       contacts?: unknown[];
+      /** بيانات التقرير الأولية (نموذج بيانات التقرير المختار) تُحفظ مع الإنشاء بدل طلب PATCH لاحق. */
+      reportData?: unknown;
     },
   ) {
     const context = await resolveRequestContext(req);
@@ -369,6 +391,7 @@ export class MachineValuationController {
       body.reportType,
       body.locations,
       body.contacts,
+      body.reportData,
     );
   }
 
