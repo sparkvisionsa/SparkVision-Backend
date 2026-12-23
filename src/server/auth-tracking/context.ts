@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { timed } from "@/common/request-timing";
 import { getMongoDb } from "@/server/mongodb";
 import { authTrackingConfig } from "./config";
 import {
@@ -6,6 +7,7 @@ import {
   getAuthCollections,
 } from "./collections";
 import {
+  randomCsrfToken,
   randomId,
   sha256,
   signToken,
@@ -37,6 +39,23 @@ type CookieState = {
   sessionMaxAgeSeconds?: number;
 };
 
+/**
+ * حقول الشركة الثقيلة لا تُقرأ مع كل طلب: ‎reportDefaults‎ وحده قد يبلغ ميجابايتين (قوالب وصور)، وكانت
+ * قراءته مرتين في كل طلب أغلب زمن الطلبات. من يحتاجها يقرأ وثيقة الشركة بنفسه (كما تفعل كل المواضع الحالية).
+ */
+const REQUEST_COMPANY_PROJECTION = {
+  reportDefaults: 0,
+  logoDataUrl: 0,
+  reportOnlySignatories: 0,
+  reportSignatoryRows: 0,
+} as const;
+
+/** الشركة كما في سياق الطلب: كل الحقول عدا الثقيلة (‎REQUEST_COMPANY_PROJECTION‎). */
+export type RequestCompanyDoc = Omit<
+  CompanyMongoDoc,
+  "reportDefaults" | "logoDataUrl" | "reportOnlySignatories" | "reportSignatoryRows"
+>;
+
 export interface RequestContext {
   now: Date;
   config: AdminConfigDoc;
@@ -44,8 +63,8 @@ export interface RequestContext {
   sessionId: string;
   session: SessionDoc;
   user: UserMongoDoc | null;
-  /** الشركة النشطة في الجلسة (من `session.activeCompanyId` + عضوية صالحة). */
-  company: CompanyMongoDoc | null;
+  /** الشركة النشطة في الجلسة (من `session.activeCompanyId` + عضوية صالحة)، بلا الحقول الثقيلة. */
+  company: RequestCompanyDoc | null;
   /** عضوية الشركة النشطة؛ null للسوبر أدمن أو بدون شركة. */
   companyMembership: UserCompanyMembershipMongoDoc | null;
   /** كل عضويات المستخدم في الشركات. */
@@ -333,7 +352,7 @@ export async function resolveRequestContext(
   const now = new Date();
   const db = await getMongoDb();
   const collections = getAuthCollections(db);
-  const config = await getSystemConfig();
+  const config = await timed("ctx.config", () => getSystemConfig());
   const userAgent = readHeader(request, "user-agent") ?? "";
   const ipAddress = getRequestIp(request);
   const geo: SessionGeoInfo = {
@@ -362,7 +381,8 @@ export async function resolveRequestContext(
   const identityId = identityPayload.id;
 
   const csrfCookie = readCookie(request, authTrackingConfig.csrfCookieName);
-  const csrfToken = csrfCookie || randomId();
+  // الرمز الموجود في الكوكي يبقى كما هو (جلسات قائمة وتطبيق ValueTech)؛ الجديد فقط بالصيغة الآمنة
+  const csrfToken = csrfCookie || randomCsrfToken();
 
   let sessionToken = readCookie(request, authTrackingConfig.sessionCookieName);
   let sessionPayload = verifyToken<SessionTokenPayload>(sessionToken);
@@ -376,9 +396,9 @@ export async function resolveRequestContext(
   }
 
   const fingerprintId = createFingerprintId(identityId, ipAddress, userAgent, payload);
-  let session =
+  let session = await timed("ctx.session", async () =>
     (await readCachedSession(sessionPayload.sid)) ??
-    (await collections.sessions.findOne({ _id: sessionPayload.sid }));
+    (await collections.sessions.findOne({ _id: sessionPayload.sid })));
 
   const timeoutMs = getEffectiveSessionTimeoutMinutes(config.sessionTimeoutMinutes) * 60 * 1000;
   const isSessionExpired =
@@ -436,50 +456,64 @@ export async function resolveRequestContext(
       now.getTime() - previousSeenAt.getTime() >= SESSION_PERSIST_INTERVAL_MS;
 
     if (shouldPersistSession) {
-      await collections.sessions.updateOne(
-        { _id: session._id },
+      const current = session;
+      await timed("ctx.persist", () => collections.sessions.updateOne(
+        { _id: current._id },
         {
           $set: {
-            lastSeenAt: session.lastSeenAt,
-            durationMs: session.durationMs,
+            lastSeenAt: current.lastSeenAt,
+            durationMs: current.durationMs,
             isActive: true,
             endTime: null,
-            fingerprintId: session.fingerprintId,
-            localBackupId: session.localBackupId ?? null,
-            device: session.device,
-            geo: session.geo,
-            userAgent: session.userAgent,
-            referrer: payload?.referrer ?? session.referrer ?? null,
+            fingerprintId: current.fingerprintId,
+            localBackupId: current.localBackupId ?? null,
+            device: current.device,
+            geo: current.geo,
+            userAgent: current.userAgent,
+            referrer: payload?.referrer ?? current.referrer ?? null,
           },
         }
-      );
+      ));
     }
   }
 
   await writeCachedSession(session);
 
-  const [user, profile, guestAttempts, blockedIdentity] = await Promise.all([
-    session.userId ? collections.users.findOne({ _id: session.userId }) : Promise.resolve(null),
-    session.userId
-      ? collections.userProfiles.findOne({ userId: session.userId })
-      : Promise.resolve(null),
-    collections.guestAttempts.findOne({ identityId }),
-    collections.blockedEntities.findOne({
-      entityType: "identity",
-      entityId: identityId,
-    }),
-  ]);
+  const sessionUserId = session.userId;
+  const loadCompany = (id: ObjectId): Promise<RequestCompanyDoc | null> =>
+    timed("ctx.company", () => collections.companies.findOne({ _id: id }, { projection: REQUEST_COMPANY_PROJECTION }));
+  // رحلة واحدة بدل ثلاث متتالية: العضويات تُقرأ بمعرّف مستخدم الجلسة (هو ‎user._id‎ نفسه)، والشركة النشطة
+  // في الجلسة تُقرأ مسبقًا ولا تُستخدم إلا بعد التحقق من العضوية أدناه كما كانت.
+  const speculativeCompanyId = sessionUserId ? session.activeCompanyId ?? null : null;
+  const [user, profile, guestAttempts, blockedIdentity, sessionUserMemberships, speculativeCompany] = await timed(
+    "ctx.user",
+    () => Promise.all([
+      sessionUserId ? collections.users.findOne({ _id: sessionUserId }) : Promise.resolve(null),
+      sessionUserId
+        ? collections.userProfiles.findOne({ userId: sessionUserId })
+        : Promise.resolve(null),
+      collections.guestAttempts.findOne({ identityId }),
+      collections.blockedEntities.findOne({
+        entityType: "identity",
+        entityId: identityId,
+      }),
+      sessionUserId
+        ? collections.userCompanyMemberships.find({ userId: sessionUserId }).toArray()
+        : Promise.resolve([] as UserCompanyMembershipMongoDoc[]),
+      speculativeCompanyId ? loadCompany(speculativeCompanyId) : Promise.resolve(null),
+    ]),
+  );
+  const companyById = (id: ObjectId) =>
+    speculativeCompanyId?.equals(id) ? Promise.resolve(speculativeCompany) : loadCompany(id);
 
-  const companyMemberships: UserCompanyMembershipMongoDoc[] = user
-    ? await collections.userCompanyMemberships.find({ userId: user._id }).toArray()
-    : [];
+  const companyMemberships: UserCompanyMembershipMongoDoc[] = user ? sessionUserMemberships : [];
 
-  let company: CompanyMongoDoc | null = null;
+  let company: RequestCompanyDoc | null = null;
   let companyMembership: UserCompanyMembershipMongoDoc | null = null;
 
   if (user?.role === "super_admin") {
     const ac = session.activeCompanyId;
-    company = ac ? await collections.companies.findOne({ _id: ac }) : null;
+    company = ac ? await companyById(ac) : null;
     companyMembership = null;
   } else if (user && companyMemberships.length > 0) {
     let activeCid: ObjectId | null = session.activeCompanyId ?? null;
@@ -491,9 +525,7 @@ export async function resolveRequestContext(
     }
     companyMembership =
       companyMemberships.find((m) => m.companyId.equals(activeCid!)) ?? null;
-    company = activeCid
-      ? await collections.companies.findOne({ _id: activeCid })
-      : null;
+    company = activeCid ? await companyById(activeCid) : null;
 
     if (
       activeCid &&
@@ -536,4 +568,20 @@ export async function resolveRequestContext(
       csrfToken,
     },
   };
+}
+
+/**
+ * سياق الطلب الذي حسبه ‎PermissionsGuard‎ لنفس الطلب. يعيده من يأتي بعده (المتحكم، الـ interceptor) بدل
+ * حسابه من جديد. مفتاحه كائن الطلب نفسه، فلا يصل لطلب آخر ولا لمستخدم آخر.
+ */
+const guardContexts = new WeakMap<Request, RequestContext>();
+
+export function rememberGuardRequestContext(request: Request, context: RequestContext): void {
+  guardContexts.set(request, context);
+}
+
+/** سياق الـ guard إن حسبه لهذا الطلب، وإلا يُحسب الآن كما كان. */
+export function requestContextOnce(request: Request): Promise<RequestContext> {
+  const context = guardContexts.get(request);
+  return context ? Promise.resolve(context) : resolveRequestContext(request);
 }

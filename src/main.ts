@@ -12,6 +12,7 @@ import { NestExpressApplication } from "@nestjs/platform-express";
 import { WinstonModule } from "nest-winston";
 import { format, transports } from "winston";
 import { AppModule } from "./app.module";
+import { requestTimingEnabled, requestTimingMiddleware } from "./common/request-timing";
 import { triggerSourceIndexWarmup } from "./server/source-indexes";
 import { RealtimeService } from "./realtime/realtime.service";
 import { uploadsAccessMiddleware } from "./uploads/uploads-access.middleware";
@@ -48,6 +49,9 @@ async function bootstrap() {
   // untrusted X-Forwarded-For entry, so clients cannot forge it. 0 = no proxy.
   const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS ?? "1", 10);
   app.set("trust proxy", Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
+
+  // قياس مراحل الطلب (‎Server-Timing‎) فقط حين ‎SPARK_TIMING=1‎.
+  if (requestTimingEnabled()) app.use(requestTimingMiddleware());
 
   app.useBodyParser("json", { limit: "100mb" });
   app.useBodyParser("urlencoded", { limit: "100mb", extended: true });

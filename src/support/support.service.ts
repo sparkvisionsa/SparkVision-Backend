@@ -7,6 +7,7 @@ import { RealtimeService } from "../realtime/realtime.service";
 import { findSupportUser, supportUserIds, supportUsers } from "./support-agents";
 import { canChangeStatus, createTicketSchema, idSchema, messageSchema, notificationReadSchema, supportUserIdSchema, ticketScope, updateTicketSchema, type SupportActor, type SupportAttachment, type SupportMessage, type SupportNotification, type SupportTicket } from "./support.types";
 
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 export interface SupportFile {
   _id: ObjectId; ticketId: string; uploaderId: string; fileId: ObjectId;
   name: string; mime: string; size: number; createdAt: Date; attached: boolean;
@@ -62,7 +63,7 @@ export class SupportService {
   constructor(private readonly realtime: RealtimeService) {}
   async db(): Promise<Db> {
     const db = await getMongoDb();
-    if (!this.indexes) this.indexes = Promise.all([
+    if (!this.indexes) this.indexes = skipStartupMaintenance() ? Promise.resolve() : Promise.all([
       db.collection("support_tickets").createIndex({ ownerId: 1, companyId: 1, updatedAt: -1 }),
       db.collection("support_tickets").createIndex({ status: 1, updatedAt: -1 }),
       db.collection("support_tickets").createIndex({ number: 1 }, { unique: true }),

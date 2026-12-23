@@ -9,6 +9,7 @@ import {
   getYallaUsedCollection,
 } from "./models/yallaMotor";
 import { getSyarahCollection, getSyarahNewCollection } from "./models/syarah";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 type IndexDirection = 1 | -1 | "text";
 type IndexSpec = {
@@ -210,6 +211,7 @@ const MOBASHER_INDEXES: IndexSpec[] = [
 ];
 
 function shouldWarmupIndexes() {
+  if (skipStartupMaintenance()) return false;
   const value = (process.env.SOURCE_INDEX_WARMUP ?? "true").trim().toLowerCase();
   return value !== "0" && value !== "false";
 }

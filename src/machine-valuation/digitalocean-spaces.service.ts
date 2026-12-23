@@ -154,6 +154,8 @@ export class DigitalOceanSpacesService {
       region,
       endpoint,
       credentials: { accessKeyId, secretAccessKey },
+      // مهلة ‎60‎ ثانية لسكوت الاتصال (لا للحجم الكلي): طلب معلّق لا يحجز الخادم للأبد
+      requestHandler: { requestTimeout: 60_000, connectionTimeout: 15_000 },
     });
   }
 
@@ -259,6 +261,31 @@ export class DigitalOceanSpacesService {
     return [this.assetImagesPrefix, projectSegment, assetSegment, imageSegment, fileSegment]
       .filter(Boolean)
       .join("/");
+  }
+
+  /** هل المفتاح تحت مجلد صور أصول هذا المشروع (‎mv-asset-images/<projectId>/…‎)؟ */
+  isAssetImageKeyOfProject(key: string, projectId: string): boolean {
+    const projectPrefix = `${this.assetImagesPrefix}/${sanitizeSpacesKeySegment(projectId, "project")}/`;
+    return key.startsWith(projectPrefix) && !key.split("/").includes("..");
+  }
+
+  /** هل المفتاح من ملفات هذا المشروع في التخزين (صور الأصول أو ملفات المشروع)؟ */
+  isProjectKey(key: string, projectId: string): boolean {
+    const projectSegment = sanitizeSpacesKeySegment(projectId, "project");
+    if (key.split("/").includes("..")) return false;
+    return this.isAssetImageKeyOfProject(key, projectId) || key.startsWith(`${this.prefix}/${projectSegment}/`);
+  }
+
+  /** مفتاح التخزين لرابط عام من ‎publicUrlForKey‎، أو ‎null‎ لأي رابط آخر. */
+  keyForPublicUrl(url: string): string | null {
+    if (!this.originEndpoint || !url.startsWith(`${this.originEndpoint}/`)) return null;
+    const rest = url.slice(this.originEndpoint.length + 1).split(/[?#]/)[0]!;
+    try {
+      const key = rest.split("/").map((segment) => decodeURIComponent(segment)).join("/");
+      return key && this.publicUrlForKey(key) === url.split(/[?#]/)[0] ? key : null;
+    } catch {
+      return null;
+    }
   }
 
   publicUrlForKey(key: string): string {

@@ -327,6 +327,48 @@ export interface MvInspectorFileDoc {
   locationIds?: string[];
 }
 
+/* ───────── تكامل «قيمة» ───────── */
+
+export const TAQEEM_SUBMISSION_STATUSES = ["uploading", "draft_created", "failed"] as const;
+export type TaqeemSubmissionStatus = (typeof TAQEEM_SUBMISSION_STATUSES)[number];
+
+/** بيانات تكامل «قيمة» على المشروع. كل حقولها اختيارية، ولا تُنسخ مع المشروع أو مع بيانات تقريره. */
+export interface MvProjectTaqeem {
+  defaultSector?: string;
+  defaultSiteScope?: "داخل الموقع" | "خارج الموقع";
+  participants?: Array<{ memberId: string; roles: string[]; percentage: number }>;
+  /** نسخة التقرير المعتمدة للرفع؛ الملف نفسه في ملفات المشروع. */
+  reportPdf?: {
+    fileId: string;
+    name: string;
+    size: number;
+    sha256: string;
+    contentHash: string;
+    at: Date;
+    by: string | null;
+  };
+  /** آخر نتيجة فحص، لشارة قائمة المشاريع دون تحميل الأصول. */
+  lastCheck?: {
+    eligible: boolean;
+    blockerCount: number;
+    warningCount: number;
+    assetCount: number;
+    total: number;
+    /** بصمة المحتوى وقت الفحص: يُعرف منها أن الاعتماد صار قديمًا. */
+    contentHash?: string;
+    at: Date;
+  };
+  ready?: { contentHash: string; at: Date; by: string | null };
+  submission?: {
+    status: TaqeemSubmissionStatus;
+    taqeemReportId?: string;
+    contentHash: string;
+    error?: string;
+    at: Date;
+    by: string | null;
+  };
+}
+
 /** حقول مشروع MV في `mv_projects` — بدون `_id`؛ يُولَّد تلقائياً في Atlas عند الإدراج. */
 export interface MvProjectDoc {
   name: string;
@@ -339,6 +381,8 @@ export interface MvProjectDoc {
   deletedAt?: Date | null;
   purgeAt?: Date | null;
   deletedBy?: ObjectId | null;
+  /** مفتاح عدم التكرار من طلب الإنشاء (‎Idempotency-Key‎): إعادة الطلب نفسه ترجع هذا المشروع. */
+  createIdempotencyKey?: string;
   purgingAt?: Date | null;
   /**
    * منشئ المشروع — نفس `users._id` (يفضّل ObjectId في BSON).
@@ -383,6 +427,8 @@ export interface MvProjectDoc {
   clientDocumentsWorkspace?: unknown;
   /** شهادة التسجيل في بوابة «تقييم» (PDF/صور) لمرفق 4 ومتغيرات القوالب. */
   sceCertificateWorkspace?: unknown;
+  /** تكامل «قيمة» (اختياري؛ المشاريع القديمة بلا هذا الحقل تعمل كما كانت). */
+  taqeem?: MvProjectTaqeem;
 }
 
 export type MvProjectMongoDoc = WithId<MvProjectDoc>;
@@ -495,6 +541,10 @@ export type PicAssetPatch = Partial<{
   voiceNotes: string[] | unknown[];
   /** حالة صفحة «تقييم الأصول» لهذا الأصل — كائن JSON أو ‎null‎ للمسح. */
   valuation: Record<string, unknown> | null;
+  /** آخر نسخة من ‎valuation‎ عرفتها الشاشة: الخادم يحفظ ما غيّرته فقط ويترك ما غيّره غيرها (مثل نافذة «قيمة»). */
+  valuationBase: Record<string, unknown> | null;
+  /** حذف صور بعينها (‎_id‎ أو ‎fileId‎ أو ‎url‎) بعملية ذرية، بدل إرسال القائمة كلها (لا تضيع صورة رُفعت للتو). */
+  removeImages: string[];
 }>;
 
 /** @deprecated استخدم ‎PicAssetPatch‎ */

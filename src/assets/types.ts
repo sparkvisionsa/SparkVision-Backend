@@ -182,6 +182,16 @@ export interface AssetTypeCounter {
   other: number;
 }
 
+/** إعدادات الأصل الخاصة بمنصة «قيمة» (اختيارية). */
+export interface AssetTaqeemFields {
+  sector?: string;
+  siteScope?: string;
+  brandUnavailable?: boolean;
+  modelUnavailable?: boolean;
+  excluded?: boolean;
+  excludeReason?: string;
+}
+
 export interface AssetDoc
   extends Omit<AssetBaseFields, "condition">,
     Omit<MachineryAssetFields, "manufactureYear">,
@@ -206,6 +216,7 @@ export interface AssetDoc
   condition?: number | string | null;
   /** سنة الصنع — قد تُخزَّن كنص في سجلات معاينة الصور */
   manufactureYear?: number | string | null;
+  taqeem?: AssetTaqeemFields;
 }
 
 /** إحصاء لكل ورقة في Excel بعد الاستيراد (بيانات خام دون معالجة) */

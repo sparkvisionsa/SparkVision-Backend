@@ -1,14 +1,18 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from "@nestjs/common";
 import type { Request } from "express";
 import { getMongoDb } from "@/server/mongodb";
-import { resolveRequestContext } from "@/server/auth-tracking/context";
+import { rememberGuardRequestContext, resolveRequestContext } from "@/server/auth-tracking/context";
 import type { ValueTechProductId } from "@/server/auth-tracking/types";
+import { timed } from "@/common/request-timing";
 import { effectivePermissionGrants } from "./permissions.service";
 
 type Requirement =
-  | { productId: ValueTechProductId; grant: string }
+  /** ‎grant‎ مصفوفة = يكفي أيٌّ منها. */
+  | { productId: ValueTechProductId; grant: string | readonly string[] }
   | { adminOnly: true }
-  | { superAdminOnly: true };
+  | { superAdminOnly: true }
+  /** مسارات خاصة بالمستخدم نفسه (السلة، إعدادات التقييم): دخول وعضوية بلا صلاحية محددة؛ الخدمة تقصرها عليه. */
+  | { memberOnly: true };
 
 function methodAction(method: string) {
   if (method === "POST") return "create";
@@ -24,6 +28,30 @@ function requestProduct(request: Request, fallback: ValueTechProductId): ValueTe
   return raw === "machine-valuation" || raw === "real-estate-valuation" ? raw : fallback;
 }
 
+/**
+ * تكامل «قيمة»: كل مسار مذكور صراحة، وقبل قواعد ‎/mv/projects‎ العامة (التي تطابق كلمات مثل ‎report‎ و‎assets‎).
+ * تعديل حقول الأصل نفسها يتطلب أيضًا ‎asset_data.edit‎، ويُفحص في ‎TaqeemController‎.
+ */
+function taqeemGrantFor(path: string, method: string): string | null {
+  const read = method === "GET" || method === "HEAD";
+  if (/\/mv\/taqeem(\/|$)/.test(path)) return read ? "reports.access" : "reports.edit";
+  const rest = /\/mv\/projects\/[^/]+\/taqeem(\/.*)?$/.exec(path);
+  if (!rest) return null;
+  switch ((rest[1] ?? "").replace(/\/+$/, "")) {
+    case "":
+    case "/assets":
+      return read ? "reports.access" : "project_workflow.edit";
+    case "/ready":
+      return read ? "reports.access" : "reports.generate";
+    case "/excel":
+      return "reports.download";
+    case "/report-pdf":
+      return read ? "reports.download" : "reports.generate";
+    default:
+      return read ? "reports.access" : "reports.edit";
+  }
+}
+
 /** Maps protected API operations to the same stable keys shown in the permission matrix. */
 export function permissionRequirementForRequest(request: Request): Requirement | null {
   const path = String(request.path || request.url || "").split("?")[0]!.toLowerCase();
@@ -33,10 +61,10 @@ export function permissionRequirementForRequest(request: Request): Requirement |
 
   // سلة المحذوفات متاحة لكل الأدوار: الخدمة تقصر كل مستخدم على ما حذفه بنفسه
   // (ومدير الشركة على شركته) وتحصر الحذف النهائي في المدير.
-  if (/\/mv\/trash(\/|$)/.test(path)) return null;
+  if (/\/mv\/trash(\/|$)/.test(path)) return { memberOnly: true };
 
   // «إعدادات التقييم» خاصة بكل مستخدم: الخدمة تقصر القراءة والحفظ على إعدادات المستخدم نفسه.
-  if (/\/mv\/valuation-settings(\/|$)/.test(path)) return null;
+  if (/\/mv\/valuation-settings(\/|$)/.test(path)) return { memberOnly: true };
 
   if (/\/locations\//.test(path)) {
     return method === "GET" ? null : { superAdminOnly: true };
@@ -46,23 +74,37 @@ export function permissionRequirementForRequest(request: Request): Requirement |
     return { productId: "machine-valuation", grant: `data_extraction.${methodAction(method)}` };
   }
 
+  // «القيمة النهائية = مجموع الأصول»: حقل من بيانات التقرير، فصلاحية حفظه صلاحية حفظها.
+  if (/\/mv\/projects\/[^/]+\/final-value\/?$/.test(path)) {
+    return { productId: "machine-valuation", grant: method === "GET" ? "projects.access" : "project_workflow.edit" };
+  }
+
+  const taqeemGrant = taqeemGrantFor(path, method);
+  if (taqeemGrant) return { productId: "machine-valuation", grant: taqeemGrant };
+
   if (path.includes("/mv/projects") || path.includes("/mv/sheets") || path.includes("/mv/upload")) {
     if (path.includes("/attachment-jobs")) {
-      const requestedScope = Array.isArray(request.query?.permissionScope)
-        ? request.query.permissionScope[0]
-        : request.query?.permissionScope;
+      // البدء يحدد حقل المهمة (‎body.field‎) فيُفحص بصلاحيته. باقي خطوات المهمة: صلاحية رفع في أحد الحقلين هنا،
+      // والمتحكم يفحص صلاحية حقل المهمة المحفوظ في الخادم (‎AttachmentUploadService.assertJobGrant‎)
+      // بدل ‎?permissionScope‎ الذي يرسله المتصفح.
       const bodyField = (request.body as { field?: unknown } | undefined)?.field;
-      const valuationScope = bodyField !== undefined
-        ? bodyField === "valuationAccountingWorkspace"
-        : requestedScope === "valuation";
-      return {
-        productId: "machine-valuation",
-        grant: valuationScope
-          ? `valuation.${method === "GET" ? "access" : "upload"}`
-          : `asset_media.${method === "GET" ? "access" : "upload"}`,
-      };
+      const action = method === "GET" ? "access" : "upload";
+      if (method === "POST" && /\/attachment-jobs\/[^/]+$/.test(path) && bodyField !== undefined) {
+        return {
+          productId: "machine-valuation",
+          grant: bodyField === "valuationAccountingWorkspace" ? `valuation.${action}` : `asset_media.${action}`,
+        };
+      }
+      return { productId: "machine-valuation", grant: [`valuation.${action}`, `asset_media.${action}`] };
     }
-    if (/word-template|pptx-template|report/.test(path)) {
+    // كل مسار باسمه: ‎clone-report-data‎ حفظ لبيانات التقرير، و‎report-selection‎ اختيار صور الأصول للتقرير.
+    if (/\/mv\/projects\/[^/]+\/clone-report-data$/.test(path)) {
+      return { productId: "machine-valuation", grant: "project_workflow.edit" };
+    }
+    if (/\/mv\/projects\/[^/]+\/asset-image-files\/report-selection$/.test(path)) {
+      return { productId: "machine-valuation", grant: "asset_media.edit" };
+    }
+    if (/\/(word-template|pptx-template)(\/|$)/.test(path)) {
       const action = method === "GET" ? "download" : method === "DELETE" ? "edit" : "generate";
       return { productId: "machine-valuation", grant: `reports.${action}` };
     }
@@ -74,8 +116,12 @@ export function permissionRequirementForRequest(request: Request): Requirement |
       const valuationAccounting = Array.isArray(request.query?.valuationAccounting)
         ? request.query.valuationAccounting[0]
         : request.query?.valuationAccounting;
-      if (valuationAccounting === "1") {
-        return { productId: "machine-valuation", grant: `valuation.${method === "GET" ? "access" : method === "POST" ? "upload" : methodAction(method)}` };
+      // ‎valuationAccounting=1‎ يحدد مكان الحفظ (ملفات حسابات القيمة على مستوى المشروع) فيطابق صلاحيته؛
+      // لا يُقبل إلا في رفع ‎/files‎ الذي يحفظ هناك فعلًا.
+      const valuationAccountingOn =
+        valuationAccounting === "1" || String(valuationAccounting || "").toLowerCase() === "true";
+      if (valuationAccountingOn && method === "POST" && /^\/api\/mv\/projects\/[^/]+\/files$/.test(path)) {
+        return { productId: "machine-valuation", grant: "valuation.upload" };
       }
       const disposition = Array.isArray(request.query?.attachment) ? request.query.attachment[0] : request.query?.attachment;
       const projectFileDownload = /\/files\/[^/]+\/download$/.test(path);
@@ -171,30 +217,39 @@ export class PermissionsGuard implements CanActivate {
     const requirement = permissionRequirementForRequest(request);
     if (!requirement) return true;
 
-    const context = await resolveRequestContext(request);
+    const context = await timed("guard.context", () => resolveRequestContext(request));
+    // المتحكم يعيد استخدامه لنفس الطلب (‎requestContextOnce‎) بدل حسابه مرة ثانية.
+    rememberGuardRequestContext(request, context);
+
+    // الحساب الموقوف (أو هويته الموقوفة) يُرفض في كل مسار محمي، قبل أي استثناء.
+    if (!context.user) throw new UnauthorizedException("يجب تسجيل الدخول.");
+    if (context.isUserBlocked || context.user.isBlocked || context.isIdentityBlocked) {
+      throw new ForbiddenException("الحساب موقوف.");
+    }
+    const isSuperAdmin = context.user.role === "super_admin";
+    // مسارات الآلات والمعدات لأعضاء الشركة فقط (ومدير المنصة): بلا عضوية لا مشروع ولا حدّ للذكاء الاصطناعي.
+    const mvPath = /\/mv(\/|$)/.test(String(request.path || request.url || "").split("?")[0]!.toLowerCase());
+    if (mvPath && !isSuperAdmin && !context.companyMembership) {
+      throw new ForbiddenException("عضوية الشركة مطلوبة.");
+    }
+    if ("memberOnly" in requirement) return true;
 
     if ("adminOnly" in requirement || "superAdminOnly" in requirement) {
-      if (!context.user) throw new UnauthorizedException("يجب تسجيل الدخول.");
-      const isSuper = context.user.role === "super_admin";
+      const isSuper = isSuperAdmin;
       const isAdmin = isSuper || context.companyMembership?.role === "company_admin";
       if ("superAdminOnly" in requirement ? isSuper : isAdmin) return true;
       throw new ForbiddenException("هذا الإجراء متاح للمدير فقط.");
     }
 
-    // Every route that maps to a product permission needs a signed-in user.
-    // This used to `return true` for anonymous requests, which left any
-    // controller that forgot its own session check open to the public.
-    if (!context.user) throw new UnauthorizedException("يجب تسجيل الدخول.");
-    if (context.isUserBlocked || context.user.isBlocked) {
-      throw new ForbiddenException("الحساب موقوف.");
-    }
-    // Users without a company membership (super admins, assigned external
-    // inspectors) are authorized by the services and access helpers themselves.
+    // Users without a company membership (super admins; outside machine valuation also
+    // assigned external inspectors) are authorized by the services and access helpers themselves.
     if (!context.companyMembership) return true;
     if (context.user.role === "super_admin" || context.companyMembership.role === "company_admin") return true;
 
-    const grants = await effectivePermissionGrants(await getMongoDb(), context, requirement.productId);
-    if (grants === null || grants.includes(requirement.grant)) return true;
+    const grants = await timed("guard.grants", async () =>
+      effectivePermissionGrants(await getMongoDb(), context, requirement.productId));
+    const accepted = typeof requirement.grant === "string" ? [requirement.grant] : requirement.grant;
+    if (grants === null || accepted.some((grant) => grants.includes(grant))) return true;
     throw new ForbiddenException("ليس لديك صلاحية لتنفيذ هذا الإجراء داخل هذا النظام.");
   }
 }

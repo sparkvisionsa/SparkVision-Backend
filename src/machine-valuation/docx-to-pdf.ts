@@ -146,6 +146,9 @@ function canCreateComObject(progId: string): boolean {
 }
 
 let cachedSoffice: string | null | undefined;
+/** عدم العثور على LibreOffice يُحفظ 5 دقائق بدل تشغيل where.exe مع كل تحويل، ثم يُعاد البحث. */
+let cachedSofficeMissAt = 0;
+const SOFFICE_MISS_TTL_MS = 5 * 60_000;
 
 type CommandResult = {
   code: number | null;
@@ -157,6 +160,7 @@ type CommandResult = {
 /** يعيد مسار LibreOffice إن وُجد، وإلا null. */
 export function resolveSofficeBinary(): string | null {
   if (cachedSoffice && fs.existsSync(cachedSoffice)) return cachedSoffice;
+  if (cachedSoffice === null && Date.now() - cachedSofficeMissAt < SOFFICE_MISS_TTL_MS) return null;
   cachedSoffice = undefined;
 
   for (const candidate of candidateSofficeBins()) {
@@ -175,6 +179,7 @@ export function resolveSofficeBinary(): string | null {
   }
 
   cachedSoffice = null;
+  cachedSofficeMissAt = Date.now();
   return null;
 }
 

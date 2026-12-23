@@ -3,6 +3,7 @@ import { Worker } from "bullmq";
 import IORedis from "ioredis";
 import { HelperToolsRecordingsService } from "./helper-tools-recordings.service";
 import { HELPER_RECORDING_QUEUE } from "./helper-tools.types";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 @Injectable()
 export class HelperRecordingWorker implements OnModuleInit, OnModuleDestroy {
@@ -16,6 +17,10 @@ export class HelperRecordingWorker implements OnModuleInit, OnModuleDestroy {
     const standaloneProcess = process.env.RECORDING_WORKER_STANDALONE_PROCESS === "true";
     if (!standaloneProcess && process.env.RECORDING_WORKER_EMBEDDED?.toLowerCase() === "false") {
       this.logger.log("Embedded recording worker is disabled.");
+      return;
+    }
+    if (!standaloneProcess && skipStartupMaintenance()) {
+      this.logger.log("startup maintenance skipped (MV_SKIP_STARTUP_MAINTENANCE=1): embedded recording worker");
       return;
     }
     const redisUrl = process.env.REDIS_URL;

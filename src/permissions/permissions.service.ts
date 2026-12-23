@@ -18,6 +18,7 @@ import type {
 } from "@/server/auth-tracking/types";
 import { catalogGrantKeys, PERMISSION_CATALOG } from "./permission-catalog";
 import { createMvTrashEntry, mvTrashActorFromContext, registerMvTrashKind } from "@/machine-valuation/mv-trash";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 const COLLECTION = "company_permission_profiles";
 const PRODUCT_IDS = ["machine-valuation", "real-estate-valuation"] as const;
@@ -52,6 +53,7 @@ registerMvTrashKind("permissionProfile", {
       { _id: { $in: membershipIds } },
       { $addToSet: { [`permissionProfileIds.${String(entry.data.productId)}`]: String(entry.data.profileId) } } as never,
     );
+    clearPermissionGrantsCache();
   },
 });
 
@@ -62,7 +64,7 @@ function profiles(db: Db) {
 let permissionIndexesPromise: Promise<void> | null = null;
 
 async function ensurePermissionIndexes(db: Db) {
-  permissionIndexesPromise ??= Promise.all([
+  permissionIndexesPromise ??= skipStartupMaintenance() ? Promise.resolve() : Promise.all([
     profiles(db).createIndex({ companyId: 1, productId: 1, name: 1 }, { unique: true }),
     profiles(db).createIndex(
       { companyId: 1, productId: 1, isDefault: 1 },
@@ -179,6 +181,34 @@ function profileIdsFor(
   return Array.isArray(value) ? [...new Set(value.filter((id) => typeof id === "string"))] : [];
 }
 
+/**
+ * صلاحيات عضو غير مدير تتطلب ثلاث رحلات متتالية إلى Mongo مع كل طلب. تُحفظ هنا لثوانٍ قليلة فقط.
+ * المفتاح يضم الشركة والمستخدم والنظام وكل ما يأتي من العضوية (الملفات المسندة والاستثناءات)، والعضوية
+ * تُقرأ من جديد مع كل طلب، فأي تغيير فيها يغيّر المفتاح فورًا. محتوى ملفات الصلاحيات وحده قد يتأخر، ويُمسح
+ * الحفظ عند أي تعديل لها في هذه العملية، وفي غيرها بعد ‎GRANTS_CACHE_TTL_MS‎ على الأكثر.
+ */
+const GRANTS_CACHE_TTL_MS = 5_000;
+const grantsCache = new Map<string, { at: number; grants: Promise<string[]> }>();
+
+export function clearPermissionGrantsCache(): void {
+  grantsCache.clear();
+}
+
+/**
+ * صلاحيات صاحب الطلب كما يقرّرها ‎PermissionsGuard‎: ‎null‎ = كل الصلاحيات (مدير المنصة، مدير الشركة،
+ * ومن بلا عضوية شركة ويُفحص في الخدمات نفسها).
+ */
+export async function requestPermissionGrants(
+  db: Db,
+  context: RequestContext,
+  productId: ValueTechProductId,
+): Promise<string[] | null> {
+  if (!context.user) return [];
+  if (context.user.role === "super_admin" || !context.companyMembership) return null;
+  if (context.companyMembership.role === "company_admin") return null;
+  return effectivePermissionGrants(db, context, productId);
+}
+
 export async function effectivePermissionGrants(
   db: Db,
   context: RequestContext,
@@ -188,13 +218,44 @@ export async function effectivePermissionGrants(
   if (context.user!.role === "super_admin" || context.companyMembership!.role === "company_admin") {
     return null;
   }
+  const membership = context.companyMembership!;
+  const assignedIds = profileIdsFor(membership, productId);
+  const overrides = membership.permissionOverrides?.[productId];
+  const key = JSON.stringify([
+    context.company!._id.toString(),
+    context.user!._id.toString(),
+    productId,
+    assignedIds,
+    overrides?.allow ?? [],
+    overrides?.deny ?? [],
+  ]);
+  const now = Date.now();
+  for (const [cachedKey, entry] of grantsCache) {
+    if (now - entry.at >= GRANTS_CACHE_TTL_MS) grantsCache.delete(cachedKey);
+  }
+  let entry = grantsCache.get(key);
+  if (!entry) {
+    entry = { at: now, grants: computePermissionGrants(db, context, productId, assignedIds) };
+    grantsCache.set(key, entry);
+    entry.grants.catch(() => {
+      if (grantsCache.get(key) === entry) grantsCache.delete(key);
+    });
+  }
+  return [...(await entry.grants)];
+}
+
+async function computePermissionGrants(
+  db: Db,
+  context: RequestContext,
+  productId: ValueTechProductId,
+  assignedIds: string[],
+): Promise<string[]> {
   const defaultProfile = await ensureDefaultProfile(
     db,
     context.company!._id,
     productId,
     context.user!._id,
   );
-  const assignedIds = profileIdsFor(context.companyMembership!, productId);
   const objectIds = assignedIds.flatMap((id) => (ObjectId.isValid(id) ? [new ObjectId(id)] : []));
   const assigned = objectIds.length
     ? await profiles(db).find({ _id: { $in: objectIds }, companyId: context.company!._id, productId }).toArray()
@@ -283,6 +344,7 @@ export async function updatePermissionProfile(request: Request, id: string, body
     if ((error as { code?: number }).code === 11000) throw new ConflictException("يوجد صلاحية بنفس الاسم داخل هذا النظام.");
     throw error;
   }
+  clearPermissionGrantsCache();
   const row = await profiles(db).findOne({ _id: current._id });
   await auditPermissionChange(db, context, request, "permission_profile_updated", {
     companyId: context.company!._id.toString(), productId, profileId: current._id.toString(), name: parsed.data.name,
@@ -317,6 +379,7 @@ export async function deletePermissionProfile(request: Request, id: string) {
     { companyId: context.company!._id, [field]: id },
     { $pull: { [field]: id } } as never,
   );
+  clearPermissionGrantsCache();
   await auditPermissionChange(db, context, request, "permission_profile_deleted", {
     companyId: context.company!._id.toString(), productId, profileId: id, name: row.name,
   });
@@ -358,6 +421,7 @@ export async function updateUserPermissionAssignment(request: Request, userId: s
       },
     },
   );
+  clearPermissionGrantsCache();
   await auditPermissionChange(db, context, request, "user_permissions_updated", {
     companyId: context.company!._id.toString(), productId, targetUserId: userId,
     profileIds: requested, allowCount: allow.length, denyCount: deny.length,

@@ -14,9 +14,11 @@ import { NameplateOcrService } from "./nameplate-ocr.service";
 import { AssetVoiceTranscriptionService } from "./asset-voice-transcription.service";
 import { ValuationSettingsService } from "./valuation-settings.service";
 import { ValuationTypeSuggestService } from "./valuation-type-suggest.service";
+import { TaqeemController } from "./taqeem/taqeem.controller";
+import { TaqeemService } from "./taqeem/taqeem.service";
 
 @Module({
-  controllers: [MachineValuationController],
+  controllers: [MachineValuationController, TaqeemController],
   providers: [
     MachineValuationService,
     AttachmentUploadService,
@@ -32,6 +34,7 @@ import { ValuationTypeSuggestService } from "./valuation-type-suggest.service";
     AssetVoiceTranscriptionService,
     ValuationSettingsService,
     ValuationTypeSuggestService,
+    TaqeemService,
   ],
 })
 export class MachineValuationModule {}

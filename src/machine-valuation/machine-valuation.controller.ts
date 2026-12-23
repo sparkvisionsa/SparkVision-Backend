@@ -47,9 +47,14 @@ import { ValuationSettingsService } from "./valuation-settings.service";
 import { ValuationTypeSuggestService } from "./valuation-type-suggest.service";
 import {
   applyContextCookies,
-  resolveRequestContext,
+  requestContextOnce,
   type RequestContext,
 } from "@/server/auth-tracking/context";
+import { getMongoDb } from "@/server/mongodb";
+import { requestPermissionGrants } from "@/permissions/permissions.service";
+import { mvUserRole } from "./mv-trash";
+import { normalizeUploadedFileTypes, setStoredFileHeaders } from "./file-content-type";
+import { RemoveTempUploadsInterceptor, tempUploadStorage, uploadedFileBuffer } from "./temp-upload-storage";
 
 function toMvAccess(context: RequestContext): MvAccessContext {
   const u = context.user;
@@ -60,7 +65,7 @@ function toMvAccess(context: RequestContext): MvAccessContext {
     userId: u?._id?.toString() ?? null,
     companyId,
     isSuperAdmin: u?.role === "super_admin",
-    userRole: u?.role ?? null,
+    userRole: mvUserRole(context),
   };
 }
 
@@ -143,7 +148,7 @@ export class MachineValuationController {
 
   @Get("valuation-settings")
   async getValuationSettings(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.valuationSettings.get(toMvAccess(context));
@@ -151,7 +156,7 @@ export class MachineValuationController {
 
   @Put("valuation-settings")
   async saveValuationSettings(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Body() body: unknown) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.valuationSettings.save(toMvAccess(context), body);
   }
@@ -159,7 +164,7 @@ export class MachineValuationController {
   /** أشهر 3 أنواع أصول لفئة جديدة (بالذكاء الاصطناعي) + أقرب قالب أعمدة. */
   @Post("valuation-settings/suggest-types")
   async suggestValuationTypes(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Body() body: unknown) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.typeSuggest.suggest(toMvAccess(context), body);
@@ -168,7 +173,7 @@ export class MachineValuationController {
   /** أشهر 5 فئات غير موجودة لدى المستخدم، وفي كل منها أشهر 5 أنواع (بالذكاء الاصطناعي). */
   @Post("valuation-settings/suggest-categories")
   async suggestValuationCategories(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Body() body: unknown) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.typeSuggest.suggestCategories(toMvAccess(context), body);
@@ -176,7 +181,7 @@ export class MachineValuationController {
 
   @Delete("valuation-settings")
   async resetValuationSettings(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.valuationSettings.reset(toMvAccess(context));
   }
@@ -194,7 +199,7 @@ export class MachineValuationController {
     @UploadedFiles() files: Express.Multer.File[],
     @Body() body: { targetFields?: unknown },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     if (!context.user) {
       throw new UnauthorizedException("يجب تسجيل الدخول لاستخدام استخراج البيانات.");
@@ -210,7 +215,7 @@ export class MachineValuationController {
 
   @Get("data-extraction/history")
   async listExtractionHistory(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Query("cursor") cursor?: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.extractionHistory.list(toMvAccess(context), cursor);
@@ -218,7 +223,7 @@ export class MachineValuationController {
 
   @Get("data-extraction/history/:id")
   async getExtractionHistory(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.extractionHistory.get(id, toMvAccess(context));
@@ -226,14 +231,14 @@ export class MachineValuationController {
 
   @Patch("data-extraction/history/:id")
   async updateExtractionHistory(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string, @Body() body: unknown) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.extractionHistory.update(id, body, toMvAccess(context));
   }
 
   @Delete("data-extraction/history/:id")
   async deleteExtractionHistory(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.extractionHistory.remove(id, toMvAccess(context));
   }
@@ -241,7 +246,7 @@ export class MachineValuationController {
   @Get("data-extraction/history/:id/:variant")
   async getExtractionFile(@Req() req: Request, @Res() res: Response, @Param("id") id: string, @Param("variant") variant: string) {
     if (!["file", "thumbnail", "preview"].includes(variant)) throw new BadRequestException("نوع المعاينة غير صالح.");
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const file = await this.extractionHistory.file(id, variant === "file" ? "original" : variant as "thumbnail" | "preview", toMvAccess(context));
     res.setHeader("Cache-Control", "private, no-store");
@@ -255,49 +260,61 @@ export class MachineValuationController {
 
   @Post("projects/:pid/attachment-jobs/:jobId")
   async beginAttachment(@Req() req: Request, @Param("pid") pid: string, @Param("jobId") jobId: string, @Body() body: any) {
-    return this.attachments.begin(pid, jobId, body, toMvAccess(await resolveRequestContext(req)));
+    return this.attachments.begin(pid, jobId, body, toMvAccess(await requestContextOnce(req)));
   }
 
   @Post("projects/:pid/attachment-jobs/:jobId/plan")
   async planAttachment(@Req() req: Request, @Param("pid") pid: string, @Param("jobId") jobId: string, @Body() body: any) {
-    return this.attachments.plan(pid, jobId, body, toMvAccess(await resolveRequestContext(req)));
+    const context = await requestContextOnce(req);
+    await this.attachments.assertJobGrant(jobId, await requestPermissionGrants(await getMongoDb(), context, "machine-valuation"));
+    return this.attachments.plan(pid, jobId, body, toMvAccess(context));
   }
 
   @Post("projects/:pid/attachment-jobs/:jobId/pages")
   @UseInterceptors(FileInterceptor("file", { storage: memoryStorage(), limits: { fileSize: ASSET_IMPORT_MAX_FILE_BYTES } }))
   async saveAttachmentPage(@Req() req: Request, @Param("pid") pid: string, @Param("jobId") jobId: string, @UploadedFile() file: Express.Multer.File, @Body("metadata") metadata: string) {
-    return this.attachments.page(pid, jobId, metadata, file, toMvAccess(await resolveRequestContext(req)));
+    const context = await requestContextOnce(req);
+    await this.attachments.assertJobGrant(jobId, await requestPermissionGrants(await getMongoDb(), context, "machine-valuation"));
+    normalizeUploadedFileTypes(file);
+    return this.attachments.page(pid, jobId, metadata, file, toMvAccess(context));
   }
 
   @Post("projects/:pid/attachment-jobs/:jobId/original/:sourceId")
   @UseInterceptors(FileInterceptor("file", { storage: memoryStorage(), limits: { fileSize: ASSET_IMPORT_MAX_FILE_BYTES } }))
   async saveAttachmentOriginal(@Req() req: Request, @Param("pid") pid: string, @Param("jobId") jobId: string, @Param("sourceId") sourceId: string, @UploadedFile() file: Express.Multer.File) {
-    return this.attachments.original(pid, jobId, sourceId, file, toMvAccess(await resolveRequestContext(req)));
+    const context = await requestContextOnce(req);
+    await this.attachments.assertJobGrant(jobId, await requestPermissionGrants(await getMongoDb(), context, "machine-valuation"));
+    normalizeUploadedFileTypes(file);
+    return this.attachments.original(pid, jobId, sourceId, file, toMvAccess(context));
   }
 
   @Post("projects/:pid/attachment-jobs/:jobId/complete")
   async completeAttachment(@Req() req: Request, @Param("pid") pid: string, @Param("jobId") jobId: string) {
-    return this.attachments.complete(pid, jobId, toMvAccess(await resolveRequestContext(req)));
+    const context = await requestContextOnce(req);
+    await this.attachments.assertJobGrant(jobId, await requestPermissionGrants(await getMongoDb(), context, "machine-valuation"));
+    return this.attachments.complete(pid, jobId, toMvAccess(context));
   }
 
   @Delete("projects/:pid/attachment-jobs/:jobId")
   async cancelAttachment(@Req() req: Request, @Param("pid") pid: string, @Param("jobId") jobId: string) {
-    return this.attachments.cancel(pid, jobId, toMvAccess(await resolveRequestContext(req)));
+    const context = await requestContextOnce(req);
+    await this.attachments.assertJobGrant(jobId, await requestPermissionGrants(await getMongoDb(), context, "machine-valuation"));
+    return this.attachments.cancel(pid, jobId, toMvAccess(context));
   }
 
   @Get("projects/:pid/attachment-jobs")
   async pendingAttachments(@Req() req: Request, @Param("pid") pid: string) {
-    return this.attachments.pending(pid, toMvAccess(await resolveRequestContext(req)));
+    return this.attachments.pending(pid, toMvAccess(await requestContextOnce(req)));
   }
 
   @Get("projects/:pid/attachment-workspaces")
   async attachmentWorkspaces(@Param("pid") pid: string, @Req() req: Request) {
-    return this.mvService.getAttachmentWorkspaces(pid, toMvAccess(await resolveRequestContext(req)));
+    return this.mvService.getAttachmentWorkspaces(pid, toMvAccess(await requestContextOnce(req)));
   }
 
   @Get("projects/:pid/asset-media-revision")
   async assetMediaRevision(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("pid") pid: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.mvService.getAssetMediaRevision(pid, toMvAccess(context));
@@ -305,14 +322,14 @@ export class MachineValuationController {
 
   @Get("projects")
   async listProjects(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.listProjects(toMvAccess(context));
   }
 
   @Get("projects/archive")
   async listProjectArchive(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.mvService.listProjectArchive(toMvAccess(context));
@@ -320,14 +337,14 @@ export class MachineValuationController {
 
   @Post("projects/:id/restore")
   async restoreProject(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.restoreProject(id, toMvAccess(context));
   }
 
   @Delete("projects/:id/permanent")
   async permanentlyDeleteProject(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.permanentlyDeleteProject(id, toMvAccess(context));
   }
@@ -337,7 +354,7 @@ export class MachineValuationController {
   /** كل ما حُذف داخل النظام: يرى المستخدم محذوفاته، ومدير الشركة محذوفات كل مستخدمي شركته. */
   @Get("trash")
   async listTrash(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.mvService.listTrash(toMvAccess(context));
@@ -345,7 +362,7 @@ export class MachineValuationController {
 
   @Post("trash/:id/restore")
   async restoreTrashItem(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const result = await this.mvService.restoreTrashItem(id, toMvAccess(context));
     if (result.projectId) {
@@ -357,7 +374,7 @@ export class MachineValuationController {
 
   @Delete("trash/:id")
   async purgeTrashItem(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param("id") id: string) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.purgeTrashItem(id, toMvAccess(context));
   }
@@ -382,7 +399,7 @@ export class MachineValuationController {
       reportData?: unknown;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.createProject(
       body.name ?? "",
@@ -392,6 +409,7 @@ export class MachineValuationController {
       body.locations,
       body.contacts,
       body.reportData,
+      req.header("idempotency-key"),
     );
   }
 
@@ -402,7 +420,7 @@ export class MachineValuationController {
     @Param("id") id: string,
     @Body() body: { locale?: string },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.duplicateProject(id, toMvAccess(context), body?.locale);
   }
@@ -414,13 +432,26 @@ export class MachineValuationController {
     @Param("id") id: string,
     @Body() body: { sourceProjectId?: string },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const sourceProjectId = body?.sourceProjectId?.trim() ?? "";
     if (!sourceProjectId) {
       throw new BadRequestException("sourceProjectId is required");
     }
     return this.mvService.cloneReportDataFromProject(id, sourceProjectId, toMvAccess(context));
+  }
+
+  /** كم مشروعًا آخر في الشركة يستخدم رقم التقرير نفسه (تحذير في «بيانات التقرير»، قراءة فقط). */
+  @Get("projects/:id/report-reference-usage")
+  async reportReferenceUsage(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("id") id: string,
+    @Query("ref") ref?: string,
+  ) {
+    const context = await requestContextOnce(req);
+    applyContextCookies(res, context);
+    return this.mvService.reportReferenceUsage(id, typeof ref === "string" ? ref : "", toMvAccess(context));
   }
 
   /** قائمة ملفات المعاين (اسم، رابط، نوع) — JSON فقط */
@@ -430,7 +461,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") id: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.listInspectorFiles(id, toMvAccess(context));
   }
@@ -441,7 +472,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") id: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.listProjectInspectors(id, toMvAccess(context));
   }
@@ -452,7 +483,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") id: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.listSystemInspectors(id, toMvAccess(context));
   }
@@ -471,11 +502,12 @@ export class MachineValuationController {
     @UploadedFile() file: Express.Multer.File,
     @Body() body: { locationIds?: unknown },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     if (!file?.buffer) {
       throw new BadRequestException("لم يُرفع أي ملف.");
     }
+    normalizeUploadedFileTypes(file);
     return this.mvService.uploadInspectorFile(id, file, toMvAccess(context), body?.locationIds);
   }
 
@@ -486,7 +518,7 @@ export class MachineValuationController {
     @Param("id") id: string,
     @Param("fileId") fileId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.deleteInspectorFile(id, fileId, toMvAccess(context));
   }
@@ -499,7 +531,7 @@ export class MachineValuationController {
     @Param("fileId") fileId: string,
     @Body() body: { name?: string },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.renameInspectorFile(id, fileId, toMvAccess(context), body?.name ?? "");
   }
@@ -512,7 +544,7 @@ export class MachineValuationController {
     @Query("attachment") attachment: string | undefined,
     @Res() res: Response,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const wantAttachment = attachment === "1" || attachment === "true";
     const rangeRaw = req.headers.range;
@@ -528,21 +560,28 @@ export class MachineValuationController {
       return;
     }
     if (payload.kind === "proxyFetch") {
-      const up = await fetch(payload.sourceUrl, {
-        redirect: "follow",
-        headers: { "User-Agent": "SparkVision-Backend/inspector-download" },
-      });
+      // مهلة ‎60‎ ثانية حتى وصول رد التخزين (لا تقطع تنزيل ملف كبير بدأ فعلًا)
+      const headersTimeout = new AbortController();
+      const headersTimer = setTimeout(() => headersTimeout.abort(), 60_000);
+      let up: globalThis.Response;
+      try {
+        up = await fetch(payload.sourceUrl, {
+          redirect: "follow",
+          headers: { "User-Agent": "SparkVision-Backend/inspector-download" },
+          signal: headersTimeout.signal,
+        });
+      } catch {
+        throw new BadGatewayException("تعذر جلب الملف من التخزين السحابي للتنزيل.");
+      } finally {
+        clearTimeout(headersTimer);
+      }
       if (!up.ok || !up.body) {
         throw new BadGatewayException("تعذر جلب الملف من التخزين السحابي للتنزيل.");
       }
       const rawCt = up.headers.get("content-type");
       const ct =
         (rawCt?.split(";")[0] ?? "").trim() || payload.mimeType || "application/octet-stream";
-      res.setHeader("Content-Type", ct);
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename*=UTF-8''${encodeURIComponent(payload.fileName)}`,
-      );
+      setStoredFileHeaders(res, ct, payload.fileName, { attachment: true });
       const len = up.headers.get("content-length");
       if (len && /^\d+$/.test(len.trim())) {
         res.setHeader("Content-Length", len.trim());
@@ -559,9 +598,7 @@ export class MachineValuationController {
       }
       return;
     }
-    const cd = wantAttachment ? "attachment" : "inline";
-    res.setHeader("Content-Type", payload.mimeType);
-    res.setHeader("Content-Disposition", `${cd}; filename*=UTF-8''${encodeURIComponent(payload.fileName)}`);
+    setStoredFileHeaders(res, payload.mimeType, payload.fileName, { attachment: wantAttachment });
     res.setHeader("Accept-Ranges", "bytes");
     if (payload.httpStatus === 206 && payload.contentRange) {
       res.status(206);
@@ -593,7 +630,7 @@ export class MachineValuationController {
      */
     @Query("picAssetMode") picAssetMode?: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const mode =
       picAssetMode === "report"
@@ -610,7 +647,7 @@ export class MachineValuationController {
     @Res() res: Response,
     @Param("id") id: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     await this.mvService.getProject(id, toMvAccess(context), { picAssetMode: "summary" });
     this.mvRealtime.subscribe(id, res);
@@ -638,9 +675,15 @@ export class MachineValuationController {
       sceCertificateWorkspace?: unknown | null;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
-    return this.mvService.updateProject(id, toMvAccess(context), body ?? {});
+    // مسار الحالة والمرحلة فقط (صلاحيته ‎project_workflow.edit‎ في الحارس)؛ باقي الحقول من ‎PATCH projects/:id‎.
+    const extra = Object.keys(body ?? {}).filter((key) => key !== "workflowStatus" && key !== "stage");
+    if (extra.length) throw new BadRequestException(`حقول غير مسموحة في هذا المسار: ${extra.join(", ")}`);
+    return this.mvService.updateProject(id, toMvAccess(context), {
+      workflowStatus: body?.workflowStatus,
+      stage: body?.stage,
+    });
   }
 
   /** حفظ تلقائي خفيف لمواقع المعاينة وأرقام التواصل (بدون بيانات التقرير). */
@@ -651,7 +694,7 @@ export class MachineValuationController {
     @Param("id") id: string,
     @Body() body: { locations?: unknown[]; contacts?: unknown[] },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.saveProjectLocations(id, toMvAccess(context), body ?? {});
   }
@@ -678,9 +721,10 @@ export class MachineValuationController {
       sceCertificateWorkspace?: unknown | null;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
-    return this.mvService.updateProject(id, toMvAccess(context), body ?? {});
+    const grants = await requestPermissionGrants(await getMongoDb(), context, "machine-valuation");
+    return this.mvService.updateProject(id, toMvAccess(context), body ?? {}, { grants });
   }
 
   @Delete("projects/:id")
@@ -689,7 +733,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") id: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.deleteProject(id, toMvAccess(context));
   }
@@ -703,7 +747,7 @@ export class MachineValuationController {
     @Param("id") projectId: string,
     @Body() body: { name?: string; parent?: string; parentSubProjectId?: string; folderKind?: "folder" | "asset" },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const parentRaw = body.parent?.trim() || body.parentSubProjectId?.trim() || undefined;
     const created = await this.mvService.createSubProject(
@@ -723,7 +767,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") projectId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const result = await this.mvService.deleteAllSubProjects(projectId, toMvAccess(context));
     this.publishRealtime(projectId, "asset-folders-changed", "subproject:delete-all");
@@ -738,7 +782,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Query("ids") idsRaw?: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const ids = String(idsRaw ?? "")
       .split(",")
@@ -758,7 +802,7 @@ export class MachineValuationController {
     @Param("pid") pid: string,
     @Param("sid") sid: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.getSubProject(pid, sid, toMvAccess(context));
   }
@@ -777,7 +821,7 @@ export class MachineValuationController {
       targetParentId?: unknown;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const result = await this.mvService.patchSubProject(pid, sid, toMvAccess(context), body);
     this.publishRealtime(pid, "asset-images-changed", "subproject:patch");
@@ -794,7 +838,7 @@ export class MachineValuationController {
     @Param("sid") sid: string,
     @Body() body: { key?: unknown; image?: unknown },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const provided = decodeBase64Body(body?.image, 16 * 1024 * 1024, "صورة اللوحة كبيرة جدًا للقراءة.");
     const image = await this.mvService.loadAssetNameplateImage(pid, sid, toMvAccess(context), body?.key, provided?.buffer);
@@ -814,7 +858,7 @@ export class MachineValuationController {
     @Param("sid") sid: string,
     @Body() body: { key?: unknown; audio?: unknown; mimeType?: unknown },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const access = toMvAccess(context);
     const key = typeof body?.key === "string" ? body.key.trim().slice(0, 2048) : "";
@@ -839,7 +883,7 @@ export class MachineValuationController {
     @Param("pid") pid: string,
     @Param("sid") sid: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const result = await this.mvService.deleteSubProject(pid, sid, toMvAccess(context));
     this.publishRealtime(pid, "asset-folders-changed", "subproject:delete");
@@ -855,7 +899,7 @@ export class MachineValuationController {
     @Param("sid") sid: string,
     @Body() body: { columnName?: string; columnIndex?: number | string | null },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.generateInspectionFoldersFromSheet(
       pid,
@@ -882,7 +926,7 @@ export class MachineValuationController {
       sheetName?: string;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const result = await this.mvService.generateInspectionFoldersFromAssetImport(pid, toMvAccess(context), {
       columnKey: body?.columnKey ?? "",
@@ -906,7 +950,7 @@ export class MachineValuationController {
     @Query("cursor") cursor?: string,
     @Query("limit") limitRaw?: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const wantsPage = cursor != null || limitRaw != null;
     if (wantsPage) {
@@ -925,7 +969,7 @@ export class MachineValuationController {
     @Query("downloadId") downloadId: string | undefined,
     @Res() res: Response,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const download = await this.mvService.getProjectAssetImagesZip(
       projectId,
@@ -981,7 +1025,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Param("downloadId") downloadId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "no-store");
     return this.mvService.getAssetImagesDownloadProgress(
@@ -993,8 +1037,9 @@ export class MachineValuationController {
 
   @Post("projects/:pid/asset-image-files")
   @UseInterceptors(
+    RemoveTempUploadsInterceptor,
     FilesInterceptor("files", 500, {
-      storage: memoryStorage(),
+      storage: tempUploadStorage(),
       limits: { fileSize: ASSET_IMPORT_MAX_FILE_BYTES },
     }),
   )
@@ -1005,7 +1050,7 @@ export class MachineValuationController {
     @Query("picAssetFolderId") picAssetFolderIdFromQuery: string | undefined,
     @UploadedFiles() files: Express.Multer.File[],
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const paths = bodyStringArray((req.body as { paths?: unknown })?.paths);
     const rawBodyPid = (req.body as { picAssetFolderId?: unknown })?.picAssetFolderId;
@@ -1015,6 +1060,7 @@ export class MachineValuationController {
       : undefined;
     const picAssetFolderId =
       (picAssetFolderIdFromQuery && picAssetFolderIdFromQuery.trim()) || fromBody;
+    normalizeUploadedFileTypes(files);
     const result = await this.mvService.uploadProjectFiles(
       projectId,
       files ?? [],
@@ -1038,7 +1084,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Body() body: { companyId?: string },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.mvService.ensurePermissionPreviewProject(
@@ -1054,7 +1100,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Body() body: { sourceProjectId?: string; mode?: "copy" | "move" },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const job = await this.mvService.startAssetImageImport(
       projectId, body?.sourceProjectId ?? "", body?.mode as "copy" | "move", toMvAccess(context),
@@ -1069,7 +1115,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("pid") projectId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     return this.mvService.listAssetImageImportSources(projectId, toMvAccess(context));
@@ -1082,7 +1128,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Param("jobId") jobId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     res.setHeader("Cache-Control", "private, no-store");
     const job = await this.mvService.getAssetImageImport(projectId, jobId, toMvAccess(context));
@@ -1103,7 +1149,7 @@ export class MachineValuationController {
     projectId: string,
     body: { folderPath?: unknown; orderedFileIds?: unknown; picAssetFolderId?: unknown },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const folderPath = typeof body?.folderPath === "string" ? body.folderPath.trim() : "";
     const rawIds = body?.orderedFileIds;
@@ -1181,7 +1227,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Body() body: { fileIds?: unknown; includeInReport?: unknown },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const rawIds = body?.fileIds;
     const fileIds =
@@ -1209,7 +1255,7 @@ export class MachineValuationController {
       targetPicAssetFolderId?: unknown;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const fileId = typeof body?.fileId === "string" ? body.fileId.trim() : "";
     const result = await this.mvService.placeProjectAssetImageFile(
@@ -1232,7 +1278,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Query("subProjectId") subProjectId?: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.listProjectFiles(
       projectId,
@@ -1248,15 +1294,16 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("pid") projectId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.listValuationExcelFiles(projectId, toMvAccess(context));
   }
 
   @Post("projects/:pid/valuation-excel-files")
   @UseInterceptors(
+    RemoveTempUploadsInterceptor,
     FilesInterceptor("files", 20, {
-      storage: memoryStorage(),
+      storage: tempUploadStorage(),
       limits: { fileSize: VALUATION_EXCEL_MAX_FILE_BYTES },
     }),
   )
@@ -1266,8 +1313,9 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @UploadedFiles() files: Express.Multer.File[],
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
+    normalizeUploadedFileTypes(files);
     return this.mvService.uploadValuationExcelFiles(projectId, files ?? [], toMvAccess(context));
   }
 
@@ -1278,18 +1326,14 @@ export class MachineValuationController {
     @Param("fid") fileId: string,
     @Res() res: Response,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const download = await this.mvService.getValuationExcelFileDownload(
       projectId,
       fileId,
       toMvAccess(context),
     );
-    res.setHeader("Content-Type", download.file.mimeType || "application/octet-stream");
-    res.setHeader(
-      "Content-Disposition",
-      `inline; filename="file"; filename*=UTF-8''${encodeURIComponent(download.file.name)}`,
-    );
+    setStoredFileHeaders(res, download.file.mimeType, download.file.name);
     return new Promise<void>((resolve, reject) => {
       download.stream.on("error", (error) => {
         if (!res.headersSent) res.status(404);
@@ -1308,15 +1352,16 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Param("fid") fileId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.deleteValuationExcelFile(projectId, fileId, toMvAccess(context));
   }
 
   @Post("projects/:pid/files")
   @UseInterceptors(
+    RemoveTempUploadsInterceptor,
     FilesInterceptor("files", 20, {
-      storage: memoryStorage(),
+      storage: tempUploadStorage(),
       limits: { fileSize: ASSET_IMPORT_MAX_FILE_BYTES },
     }),
   )
@@ -1328,7 +1373,7 @@ export class MachineValuationController {
     @Query("valuationAccounting") valuationAccountingFromQuery: string | undefined,
     @UploadedFiles() files: Express.Multer.File[],
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const raw = (req.body as { subProjectId?: string | string[] })?.subProjectId;
     const fromBody =
@@ -1342,6 +1387,10 @@ export class MachineValuationController {
     const preferDigitalOcean =
       valuationAccountingFromQuery === "1" ||
       String(valuationAccountingFromQuery || "").toLowerCase() === "true";
+    if (preferDigitalOcean && subProjectId) {
+      throw new BadRequestException("ملفات حسابات القيمة تُرفع على مستوى المشروع فقط.");
+    }
+    normalizeUploadedFileTypes(files);
     return this.mvService.uploadProjectFiles(
       projectId,
       files ?? [],
@@ -1382,7 +1431,7 @@ export class MachineValuationController {
       };
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     await this.attachments.assertReady(projectId, toMvAccess(context));
     return this.wordTemplateMerge.mergeAndRespond(projectId, toMvAccess(context), body, res);
@@ -1412,7 +1461,7 @@ export class MachineValuationController {
       };
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     await this.attachments.assertReady(projectId, toMvAccess(context));
     return this.pptxTemplateMerge.mergeAndRespond(projectId, toMvAccess(context), body ?? {}, res);
@@ -1425,7 +1474,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Param("token") token: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     // تأكيد صلاحية الوصول للمشروع قبل تنزيل PDF المؤقت
     await this.mvService.getProject(projectId, toMvAccess(context), { picAssetMode: "report" });
@@ -1439,7 +1488,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Param("token") token: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     await this.mvService.getProject(projectId, toMvAccess(context), { picAssetMode: "report" });
     return this.pptxTemplateMerge.respondWithPendingPdf(projectId, token, res);
@@ -1452,18 +1501,14 @@ export class MachineValuationController {
     @Param("fid") fileId: string,
     @Res() res: Response,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const download = await this.mvService.getProjectFileDownload(
       projectId,
       fileId,
       toMvAccess(context),
     );
-    res.setHeader("Content-Type", download.file.mimeType || "application/octet-stream");
-    res.setHeader(
-      "Content-Disposition",
-      `inline; filename="file"; filename*=UTF-8''${encodeURIComponent(download.file.name)}`,
-    );
+    setStoredFileHeaders(res, download.file.mimeType, download.file.name);
 
     return new Promise<void>((resolve, reject) => {
       download.stream.on("error", (error) => {
@@ -1487,7 +1532,7 @@ export class MachineValuationController {
     @Param("pid") projectId: string,
     @Param("fid") fileId: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const result = await this.mvService.deleteProjectFile(projectId, fileId, toMvAccess(context));
     this.publishRealtime(projectId, "asset-images-changed", "project-file:delete");
@@ -1497,7 +1542,9 @@ export class MachineValuationController {
 
   @Post("upload")
   @UseInterceptors(
+    RemoveTempUploadsInterceptor,
     FileInterceptor("file", {
+      storage: tempUploadStorage(),
       limits: { fileSize: VALUATION_EXCEL_MAX_FILE_BYTES },
     }),
   )
@@ -1519,7 +1566,7 @@ export class MachineValuationController {
         saveErrors: [] as string[],
       };
     }
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     const mvCtx = toMvAccess(context);
 
@@ -1528,7 +1575,7 @@ export class MachineValuationController {
         ? sourceFileNameUtf8.trim()
         : decodeUploadFilename(file.originalname || "");
     const parsed = await this.fileParser.parse(
-      file.buffer,
+      await uploadedFileBuffer(file),
       fileName,
       file.mimetype,
     );
@@ -1583,7 +1630,7 @@ export class MachineValuationController {
     @Query("projectId") projectId: string,
     @Query("subProjectId") subProjectId?: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.listSheets(projectId, toMvAccess(context), subProjectId || undefined);
   }
@@ -1594,7 +1641,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") id: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.getSheet(id, toMvAccess(context));
   }
@@ -1615,7 +1662,7 @@ export class MachineValuationController {
       spreadsheetMeta?: MvSpreadsheetMeta;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.createSheet(body, toMvAccess(context));
   }
@@ -1633,7 +1680,7 @@ export class MachineValuationController {
       spreadsheetMeta?: MvSpreadsheetMeta;
     },
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.updateSheet(id, body, toMvAccess(context));
   }
@@ -1648,7 +1695,7 @@ export class MachineValuationController {
     if (!projectId?.trim()) {
       throw new BadRequestException("projectId is required");
     }
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.deleteAllSheets(
       projectId.trim(),
@@ -1663,7 +1710,7 @@ export class MachineValuationController {
     @Res({ passthrough: true }) res: Response,
     @Param("id") id: string,
   ) {
-    const context = await resolveRequestContext(req);
+    const context = await requestContextOnce(req);
     applyContextCookies(res, context);
     return this.mvService.deleteSheet(id, toMvAccess(context));
   }

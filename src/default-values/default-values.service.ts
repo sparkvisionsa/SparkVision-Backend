@@ -17,6 +17,7 @@ import {
   sequenceCapacity,
 } from "@/lib/assignment-number";
 import { sanitizeValues, buildResolved } from "./default-fields";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 const MAX_ATTEMPTS = 25;
 
@@ -83,7 +84,7 @@ export class DefaultValuesService {
     const db = await getMongoDb();
     const col = db.collection<CompanyDefaultsDoc>(COMPANY_DEFAULTS_COLLECTION);
     if (!this.indexReady) {
-      this.indexReady = col
+      this.indexReady = skipStartupMaintenance() ? Promise.resolve() : col
         .createIndex({ companyId: 1, productId: 1 }, { unique: true })
         .catch(() => {
           this.indexReady = null; // retry next call

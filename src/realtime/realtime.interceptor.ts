@@ -2,7 +2,7 @@ import { Injectable, NestInterceptor, ExecutionContext, CallHandler, Logger } fr
 import { tap } from "rxjs";
 import type { Request } from "express";
 import { ObjectId } from "mongodb";
-import { resolveRequestContext } from "../server/auth-tracking/context";
+import { requestContextOnce, resolveRequestContext } from "../server/auth-tracking/context";
 import { getMongoDb } from "../server/mongodb";
 import { MV_PROJECTS_COLLECTION } from "../machine-valuation/collections";
 import { RealtimeService } from "./realtime.service";
@@ -69,7 +69,9 @@ export class RealtimeInterceptor implements NestInterceptor {
       : Promise.resolve(null);
     return next.handle().pipe(tap((value: unknown) => {
       // Invalidations carry no records, only a hint to refetch through authorized APIs.
-      void Promise.all([resolveRequestContext(req), ownerCompany]).then(([actor, owner]) => {
+      // مسارات ‎/mv‎ لا تغيّر الجلسة: سياق الـ guard لنفس الطلب يكفي، بلا قراءة المستخدم والشركة مرة ثالثة.
+      const actorContext = resource === "mv" ? requestContextOnce(req) : resolveRequestContext(req);
+      void Promise.all([actorContext, ownerCompany]).then(([actor, owner]) => {
         if (!actor.user || actor.isUserBlocked || actor.isIdentityBlocked) return;
         const companies = [
           actor.company ? String(actor.company._id) : null,

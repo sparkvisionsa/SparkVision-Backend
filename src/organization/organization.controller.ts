@@ -129,6 +129,12 @@ export class OrganizationController {
   async companyReportDefaults(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     const result = await getCompanyReportDefaultsForMember(req);
     applyContextCookies(res, result.context);
+    // لوحة المشاريع تحتاج أسماء «أنواع المشاريع» فقط: بلا التواقيع والقوالب والنصوص (الرد الكامل قد يتجاوز ‎1‎ م.ب).
+    // ‎ETag‎/‎304‎ من ‎Express‎ تلقائيًا لكل رد ‎GET‎.
+    if (req.query?.fields === "reportDataModels") {
+      const reportDefaults = result.payload.reportDefaults as { reportDataModels?: unknown } | undefined;
+      return { reportDefaults: { reportDataModels: reportDefaults?.reportDataModels } };
+    }
     return result.payload;
   }
 

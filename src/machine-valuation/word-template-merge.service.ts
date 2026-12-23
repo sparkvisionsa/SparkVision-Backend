@@ -1,3 +1,4 @@
+import { formatFinalValueNumber } from "./final-value-format";
 import { Injectable, Logger, BadRequestException, NotFoundException } from "@nestjs/common";
 import { Response } from "express";
 import * as fs from "fs";
@@ -26,6 +27,7 @@ import {
   loadReportTemplateIdentity,
   type ReportTemplateIdentity,
 } from "./report-template-values";
+import { Readable } from "node:stream";
 
 type MergeImageLayout = {
   imagesPerRow: number;
@@ -146,6 +148,9 @@ type OptimizeImageSettings = {
 };
 
 const WORD_IMAGE_CACHE_VERSION = "v1";
+/** صور الدمج من روابط تخزين المشروع: مهلة وحد أقصى للحجم. */
+const MERGE_IMAGE_FETCH_TIMEOUT_MS = 30_000;
+const MERGE_IMAGE_MAX_BYTES = 25 * 1024 * 1024;
 const WORD_IMAGE_CACHE_TTL_MS = 6 * 60 * 60_000;
 const WORD_IMAGE_CACHE_CLEANUP_INTERVAL_MS = 60 * 60_000;
 const wordImageCacheInflight = new Map<string, Promise<string | null>>();
@@ -665,10 +670,8 @@ function coerceFiniteNumber(value: unknown): number | null {
 function formatFinalValueAmount(value: unknown): string {
   const amount = coerceFiniteNumber(value);
   if (amount == null) return "";
-  return new Intl.NumberFormat("en-US", {
-    maximumFractionDigits: 0,
-    useGrouping: true,
-  }).format(amount);
+  // نفس الرقم المخزّن والمرسل لـ«قيمة» (هللتان إن وُجدت هللات)
+  return formatFinalValueNumber(amount);
 }
 
 function formatFinalValueOpinion(reportData: Record<string, unknown>): string {
@@ -1578,12 +1581,13 @@ export class WordTemplateMergeService {
           const msg = err instanceof Error ? err.message : String(err);
           this.logger.warn(`Word→PDF conversion failed for ${projectId}: ${msg}`);
           if (pdfOnly) {
-            throw new BadRequestException(`Could not convert the Word report to PDF: ${msg}`);
+            throw new BadRequestException("تعذر تحويل التقرير إلى PDF على الخادم.");
           }
           res.setHeader("X-Word-Merge-Pdf", "0");
+          // رسالة عامة فقط: التفاصيل (مخرجات LibreOffice/Word، أسماء الإعدادات) في سجل الخادم أعلاه.
           res.setHeader(
             "X-Word-Merge-Pdf-Error",
-            encodeURIComponent(msg.slice(0, 300)),
+            encodeURIComponent("تعذر تحويل التقرير إلى PDF على الخادم."),
           );
           // نكمل بتنزيل Word فقط حتى لا يفشل التصدير بالكامل
         }
@@ -1760,7 +1764,7 @@ export class WordTemplateMergeService {
         const download = await this.mvService.getProjectFileDownload(projectId, source.fileId, ctx);
         buffer = await bufferFromStream(download.stream);
       } else {
-        buffer = await this.fetchImageBuffer(source.url, ctx);
+        buffer = await this.fetchImageBuffer(source.url, projectId, ctx);
       }
       if (!buffer || buffer.byteLength === 0) return null;
 
@@ -1824,7 +1828,11 @@ export class WordTemplateMergeService {
       .filter(Boolean);
   }
 
-  private async fetchImageBuffer(url: string, ctx: MvAccessContext): Promise<Buffer | null> {
+  /**
+   * صورة من رابط في الطلب: ملف من ملفات هذا المشروع (‎/api/mv/projects/<id>/files/…‎ أو رابط تخزيننا العام
+   * تحت مجلد المشروع) أو ‎data:‎. أي رابط آخر يُرفض (لا يجلب الخادم روابط عشوائية)، بمهلة 30 ثانية وحد 25 م.ب.
+   */
+  private async fetchImageBuffer(url: string, projectId: string, ctx: MvAccessContext): Promise<Buffer | null> {
     const trimmed = url.trim();
     if (!trimmed) return null;
     try {
@@ -1833,6 +1841,7 @@ export class WordTemplateMergeService {
       );
       if (fileMatch) {
         const [, pid, fid] = fileMatch;
+        if (pid !== projectId) return null;
         const dl = await this.mvService.getProjectFileDownload(pid!, fid!, ctx);
         return bufferFromStream(dl.stream);
       }
@@ -1843,9 +1852,19 @@ export class WordTemplateMergeService {
       }
 
       if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-        const res = await fetch(trimmed);
-        if (!res.ok) return null;
-        return Buffer.from(await res.arrayBuffer());
+        if (!this.mvService.isProjectStorageUrl(trimmed, projectId)) return null;
+        const res = await fetch(trimmed, { redirect: "error", signal: AbortSignal.timeout(MERGE_IMAGE_FETCH_TIMEOUT_MS) });
+        if (!res.ok || !res.body) return null;
+        const declared = Number(res.headers.get("content-length"));
+        if (Number.isFinite(declared) && declared > MERGE_IMAGE_MAX_BYTES) return null;
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of Readable.fromWeb(res.body as import("stream/web").ReadableStream)) {
+          total += (chunk as Buffer).length;
+          if (total > MERGE_IMAGE_MAX_BYTES) return null;
+          chunks.push(chunk as Buffer);
+        }
+        return Buffer.concat(chunks);
       }
     } catch {
       return null;

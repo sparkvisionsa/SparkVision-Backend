@@ -12,6 +12,7 @@
  */
 import { BadRequestException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { GridFSBucket, ObjectId, type Db, type Document, type Filter } from "mongodb";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 export const MV_TRASH_COLLECTION = "mv_trash";
 export const MV_TRASH_DOCS_COLLECTION = "mv_trash_docs";
@@ -98,16 +99,29 @@ export function mvTrashObjectId(value: unknown): ObjectId | null {
   return null;
 }
 
+/**
+ * دور المستخدم في نظام الآلات والمعدات: دوره في عضوية الشركة النشطة، لا ‎user.role‎ العام
+ * (قد يكون مديرًا في شركة ومعاينًا في أخرى). مدير المنصة يبقى ‎super_admin‎.
+ */
+export function mvUserRole(context: {
+  user?: { role?: string | null } | null;
+  companyMembership?: { role?: string | null } | null;
+}): string | null {
+  if (context.user?.role === "super_admin") return "super_admin";
+  return context.companyMembership?.role ?? null;
+}
+
 /** يبني هوية منفّذ الحذف من سياق الطلب (للخدمات خارج متحكم النظام). */
 export function mvTrashActorFromContext(context: {
   user?: { _id: ObjectId; role: string } | null;
   company?: { _id: ObjectId } | null;
+  companyMembership?: { role?: string | null } | null;
 }): MvTrashActor {
   return {
     userId: context.user?._id.toString() ?? null,
     companyId: context.company?._id.toString() ?? null,
     isSuperAdmin: context.user?.role === "super_admin",
-    userRole: context.user?.role ?? null,
+    userRole: mvUserRole(context),
   };
 }
 
@@ -142,7 +156,7 @@ export function mvTrashRestoreUntil(deletedAt: Date, actor: MvTrashActor): Date 
 let indexesReady: Promise<void> | undefined;
 export function ensureMvTrashIndexes(db: Db): Promise<void> {
   if (!indexesReady) {
-    indexesReady = Promise.all([
+    indexesReady = skipStartupMaintenance() ? Promise.resolve() : Promise.all([
       db.collection(MV_TRASH_COLLECTION).createIndex({ companyId: 1, deletedAt: -1 }),
       db.collection(MV_TRASH_COLLECTION).createIndex({ deletedBy: 1, deletedAt: -1 }),
       db.collection(MV_TRASH_COLLECTION).createIndex({ projectId: 1 }),

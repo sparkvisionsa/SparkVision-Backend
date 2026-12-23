@@ -17,9 +17,10 @@ import { ATTACHMENT_FIELDS, attachmentWorkspaceUpdate } from "./attachment-works
 import { PassThrough, Readable } from "node:stream";
 import ZipStream from "zip-stream";
 import { tryCoerceToObjectId, tryParseObjectId } from "@/common/object-id.util";
-import { AnyBulkWriteOperation, type Db, Filter, GridFSBucket, ObjectId } from "mongodb";
+import { AnyBulkWriteOperation, type Db, Filter, GridFSBucket, ObjectId, type UpdateFilter } from "mongodb";
 import { getMongoDb } from "@/server/mongodb";
 import { getAuthCollections } from "@/server/auth-tracking/collections";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 import type { UserDoc, UserProfileDoc } from "@/server/auth-tracking/types";
 import {
   formatReferenceNumber,
@@ -123,8 +124,42 @@ import {
   type MvEmbeddedSpec,
   type MvTrashEntry,
 } from "./mv-trash";
+import { rowsUnderPhotosRoot } from "./taqeem/taqeem-asset-order";
+import { stableJson, taqeemListSummary } from "./taqeem/taqeem-package";
+import { sanitizeReportHtml } from "./report-html-sanitize";
+
+/**
+ * صلاحيات تعديل كل حقل من ‎PATCH /mv/projects/:id‎: يكفي واحد منها. الحقل الذي يُرسَل بقيمته المحفوظة
+ * نفسها لا يحتاج صلاحية (شاشتا التقرير ترسلان الاسم والنوع كما هما مع بيانات التقرير).
+ * كل مجموعة = صلاحية المسار الذي تحفظ منه الشاشات هذا الحقل اليوم في ‎permissions.guard.ts‎.
+ */
+export const MV_PROJECT_FIELD_GRANTS: Record<string, readonly string[]> = {
+  workflowStatus: ["projects.edit"],
+  stage: ["projects.edit"],
+  name: ["projects.edit", "project_workflow.edit"],
+  reportType: ["projects.edit", "project_workflow.edit"],
+  reportData: ["project_workflow.edit", "reports.edit"],
+  locations: ["projects.edit"],
+  contacts: ["projects.edit"],
+  inspectionAssignments: ["projects.edit"],
+  valuationAccountingWorkspace: ["valuation.edit", "reports.edit"],
+  assetValuationSettings: ["projects.edit"],
+  valuationReadyExcelWorkspace: ["projects.edit"],
+  clientDocumentsWorkspace: ["asset_media.delete"],
+  sceCertificateWorkspace: ["asset_media.delete"],
+};
 
 const MV_PHOTO_FOLDER_FILTER = { isAssetFolder: true as const };
+/**
+ * حقول وثيقة الأصل التي تقرأها «الرفع على قيمة» (‎loadTaqeemAssets‎): المطابقة مع المجلد (‎parent/name/lable‎)،
+ * وما يُنقل من ‎serializePicAsset‎، واحتياط الكمية والموقع في ‎normalizedData‎ و‎rawData‎.
+ */
+const TAQEEM_ASSET_PROJECTION = {
+  _id: 1, projectId: 1, parent: 1, name: 1, lable: 1, createdAt: 1, importedAt: 1, updatedAt: 1,
+  writtenDescription: 1, condition: 1, quantity: 1, brand: 1, model: 1, manufactureYear: 1, kilometersDriven: 1,
+  asset_location: 1, newAssetLocation: 1, assetType: 1, isPresent: 1, valuation: 1, taqeem: 1,
+  "normalizedData.quantity": 1, "normalizedData.asset_location": 1, "rawData.quantity": 1,
+} as const;
 const EXTERNAL_ASSET_IMAGE_FETCH_TIMEOUT_MS = 15_000;
 const MV_VALUATION_EXCEL_SCOPE = "valuation-excel" as const;
 const PERMISSION_PREVIEW_PROJECT_NAME = "مشروع معاينة الصلاحيات — بيانات تجريبية";
@@ -1000,7 +1035,7 @@ function sanitizeReportData(raw: unknown): MvProjectReportData {
     wordTemplateId: sanitizeOptionalText(data.wordTemplateId, 120),
     pptxTemplateId: sanitizeOptionalText(data.pptxTemplateId, 120),
     reportPresentationDraft: data.reportPresentationDraft !== false,
-    receivedClientDocumentsHtml: sanitizeOptionalText(data.receivedClientDocumentsHtml, 50_000),
+    receivedClientDocumentsHtml: sanitizeReportHtml(sanitizeOptionalText(data.receivedClientDocumentsHtml, 50_000)),
     clientDocumentsImagesPerRow: (() => {
       const n = Math.trunc(Number(data.clientDocumentsImagesPerRow));
       return n === 1 || n === 2 || n === 3 ? n : 2;
@@ -1029,9 +1064,9 @@ function sanitizeReportData(raw: unknown): MvProjectReportData {
       const n = Math.trunc(Number(data.pptxClientImagesPerRow));
       return Number.isFinite(n) ? Math.max(1, Math.min(6, n)) : 3;
     })(),
-    sceRegistrationCertificateHtml: sanitizeOptionalText(data.sceRegistrationCertificateHtml, 50_000),
+    sceRegistrationCertificateHtml: sanitizeReportHtml(sanitizeOptionalText(data.sceRegistrationCertificateHtml, 50_000)),
     reportTextOverrides: sanitizeReportTextOverrides(data.reportTextOverrides),
-    reportIntroExtraHtml: sanitizeOptionalText(data.reportIntroExtraHtml, 50_000),
+    reportIntroExtraHtml: sanitizeReportHtml(sanitizeOptionalText(data.reportIntroExtraHtml, 50_000)),
     reportNarrativeB1: sanitizeOptionalText(data.reportNarrativeB1, 50_000),
     reportNarrativeB2: sanitizeOptionalText(data.reportNarrativeB2, 50_000),
     reportNarrativeB3: sanitizeOptionalText(data.reportNarrativeB3, 50_000),
@@ -1216,6 +1251,50 @@ export function cloneMongoSafeJson(value: unknown, depth = 0): unknown {
     return out;
   }
   return null;
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * عمليات ‎$set/$unset‎ بمسارات نقطية لما غيّرته الشاشة فقط: الفرق بين ‎base‎ (ما عرفته الشاشة) و‎next‎ (ما ترسله)،
+ * مطبّقًا على المخزّن. ما لم تغيّره الشاشة يبقى كما في قاعدة البيانات ولو غيّره غيرها بعد فتحها.
+ */
+export function valuationMergeOps(
+  stored: unknown,
+  base: unknown,
+  next: unknown,
+  path = "valuation",
+): { set: Record<string, unknown>; unset: string[] } {
+  const ops = { set: {} as Record<string, unknown>, unset: [] as string[] };
+  const walk = (storedAt: unknown, baseAt: unknown, nextAt: unknown, at: string) => {
+    if (!isPlainJsonObject(storedAt) || !isPlainJsonObject(baseAt) || !isPlainJsonObject(nextAt)) {
+      ops.set[at] = nextAt;
+      return;
+    }
+    const keys = new Set([...Object.keys(baseAt), ...Object.keys(nextAt)]);
+    // مفتاح لا يصلح جزءًا من مسار ‎Mongo‎ (فيه نقطة كرابط مقطع صوتي، أو يبدأ بـ ‎$‎، أو فارغ): يُحفظ الكائن الأب كاملًا.
+    for (const key of keys) {
+      if (!key || key.includes(".") || key.startsWith("$")) {
+        ops.set[at] = nextAt;
+        return;
+      }
+    }
+    for (const key of keys) {
+      const child = `${at}.${key}`;
+      if (!(key in nextAt)) {
+        if (key in storedAt) ops.unset.push(child);
+      } else if (!(key in baseAt) || !(key in storedAt)) {
+        ops.set[child] = nextAt[key];
+      } else if (stableJson(baseAt[key]) !== stableJson(nextAt[key])) {
+        walk(storedAt[key], baseAt[key], nextAt[key], child);
+      }
+    }
+  };
+  if (stableJson(base) === stableJson(next)) return ops;
+  walk(stored, base, next, path);
+  return ops;
 }
 
 /** يتحقق من كائن JSON معتم (حالة تقييم أصل أو إعدادات تقييم المشروع) قبل الحفظ. */
@@ -1681,6 +1760,51 @@ function assetImageImportLeaves(raw: unknown): unknown[] {
   if (typeof raw !== "object") return [];
   if ("url" in raw || "fileId" in raw || "_id" in raw) return [raw];
   return Object.values(raw).flatMap(assetImageImportLeaves);
+}
+
+/** هل عنصر الوسائط هو أحد المفاتيح (‎_id‎ أو ‎fileId‎ أو ‎url‎)؟ */
+function mediaMatchesKey(item: unknown, keys: ReadonlySet<string>): boolean {
+  if (item instanceof ObjectId || typeof item === "string") return keys.has(String(item));
+  if (!item || typeof item !== "object") return false;
+  const { _id, fileId, url } = item as { _id?: unknown; fileId?: unknown; url?: unknown };
+  return [_id, fileId, url].some((value) => value != null && value !== "" && keys.has(String(value)));
+}
+
+/** ‎$pull‎ للعناصر المطابقة في قائمة الصور (مصفوفة أو كائن مصنّف)، أو ‎null‎ إن احتاجت القائمة استبدالًا كاملًا. */
+function pullImagesByKeys(raw: unknown, keys: ReadonlySet<string>): Record<string, unknown> | null {
+  const strings = [...keys];
+  const values: unknown[] = [...strings, ...strings.filter((key) => ObjectId.isValid(key) && /^[a-f\d]{24}$/i.test(key)).map((key) => new ObjectId(key))];
+  const condition = { $or: [{ _id: { $in: values } }, { fileId: { $in: values } }, { url: { $in: strings } }] };
+  const lists: Array<[string, unknown[]]> = Array.isArray(raw)
+    ? [["images", raw]]
+    : isPicAssetCategorizedImagesObject(raw)
+      ? Object.entries(raw).flatMap(([key, value]): Array<[string, unknown[]]> => (Array.isArray(value) ? [[`images.${key}`, value]] : []))
+      : [];
+  const pull: Record<string, unknown> = {};
+  for (const [path, list] of lists) {
+    const hits = list.filter((item) => mediaMatchesKey(item, keys));
+    if (!hits.length) continue;
+    if (hits.some((item) => !item || typeof item !== "object" || item instanceof ObjectId)) return null;
+    pull[path] = condition;
+  }
+  return pull;
+}
+
+/** نفس القائمة بلا العناصر المطابقة (بنفس الشكل: مصفوفة أو كائن مصنّف). */
+function imagesWithoutKeys(raw: unknown, keys: ReadonlySet<string>): unknown {
+  if (Array.isArray(raw)) return raw.filter((item) => !mediaMatchesKey(item, keys));
+  if (isPicAssetCategorizedImagesObject(raw)) {
+    return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, imagesWithoutKeys(value, keys)]));
+  }
+  return raw;
+}
+
+/** مفاتيح ‎Spaces‎ (‎publicId‎) في قائمة وسائط أصل (مصفوفة أو كائن مصنّف). */
+function mediaPublicIds(raw: unknown): string[] {
+  return assetImageImportLeaves(raw).flatMap((leaf) => {
+    const id = leaf && typeof leaf === "object" ? (leaf as { publicId?: unknown }).publicId : undefined;
+    return typeof id === "string" && id.length > 0 ? [id] : [];
+  });
 }
 
 const PROJECT_ARCHIVE_COMPANY_RESTORE_DAYS = 30;
@@ -4461,7 +4585,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
 
   async assertAttachmentAccess(projectId: string, ctx: MvAccessContext, readOnly = false) {
     if (!ctx.userId || (!readOnly && ctx.userRole === "inspector")) throw new ForbiddenException("لا تملك صلاحية تعديل مرفقات التقرير.");
-    await this.loadProjectForAccess(await getMongoDb(), toId(projectId), ctx);
+    await this.loadProjectLightForAccess(await getMongoDb(), toId(projectId), ctx);
   }
 
   async getAttachmentWorkspaces(projectId: string, ctx: MvAccessContext) {
@@ -4478,7 +4602,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   private readonly assetRevisionCache = new Map<string, { expires: number; value: Promise<string> }>();
   async getAssetMediaRevision(projectId: string, ctx: MvAccessContext) {
     const db = await getMongoDb(), pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     let row = this.assetRevisionCache.get(projectId);
     if (!row || row.expires < Date.now()) {
       if (this.assetRevisionCache.size > 128) this.assetRevisionCache.clear();
@@ -4517,7 +4641,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   ) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     this.trimAssetImagesDownloadJobs();
     const job = this.assetImagesDownloadJobs.get(downloadId);
     if (!job || job.projectId !== pid.toString()) {
@@ -4819,6 +4943,11 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleInit() {
+    if (skipStartupMaintenance()) {
+      // الترحيلات والفهارس وحذف المجلدات المهجورة وتنظيف الأرشيف كل ساعة: كلها كتابة على القاعدة كلها
+      this.logger.log("startup maintenance skipped (MV_SKIP_STARTUP_MAINTENANCE=1): migrations, indexes, archive purge");
+      return;
+    }
     const db = await getMongoDb();
     await this.dropAbandonedLegacyPhotoStorageCollection(db);
     const mvCol = db.collection<MvProjectDoc>(MV_PROJECTS_COLLECTION);
@@ -5776,7 +5905,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     subProjectId: ObjectId | undefined,
     ctx: MvAccessContext,
   ) {
-    await this.loadProjectForAccess(db, projectId, ctx);
+    await this.loadProjectLightForAccess(db, projectId, ctx);
 
     if (subProjectId) {
       const inMv = await db.collection<MvSubProjectDoc>(MV_SUBPROJECTS_COLLECTION).findOne({
@@ -6058,6 +6187,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           const ref = image as { publicId?: unknown; url?: unknown };
           if (typeof ref.publicId !== "string" || typeof ref.url !== "string") continue;
           if (ref.url !== this.inspectorSpaces.publicUrlForKey(ref.publicId)) continue;
+          // لا يُحذف من التخزين إلا مفتاح تحت مجلد هذا المشروع.
+          if (!entry.projectId || !this.inspectorSpaces.isAssetImageKeyOfProject(ref.publicId, entry.projectId.toString())) continue;
           const stillUsed = await db.collection(ASSETS_COLLECTION).countDocuments({
             ...(entry.projectId ? { projectId: entry.projectId } : {}),
             $or: ["images", "images.plate", "images.odometer", "images.brand", "images.details", "images.other"]
@@ -6452,6 +6583,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       reportData: {
         reportDataModelId: 1,
         valuationMethod: 1,
+        /** رقم التقرير المعتمد للرفع — يعرضه عمود «الرقم المرجعي» (عرض فقط). */
+        reportReference: 1,
         valuationPurpose: 1,
         valuePremise: 1,
         valuationBasis: 1,
@@ -6464,6 +6597,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         finalValue: 1,
         reportTemplateId: 1,
       },
+      taqeem: { lastCheck: 1, ready: 1, submission: 1 },
     } as const;
 
     let projects: MvProjectMongoDoc[];
@@ -6753,6 +6887,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
           reportType: projectReportType(p),
           /** ملخص خفيف: نوع المشروع (نموذج بيانات التقرير) وحقول اكتمال الخطوات لصفحة المشاريع. */
           ...(reportDataSummary ? { reportData: reportDataSummary } : {}),
+          /** حالة «قيمة» من الحقول المخزنة فقط (بلا تحميل الأصول). */
+          taqeem: taqeemListSummary(p.taqeem),
           createdByUserId: (() => {
             const id = tryCoerceToObjectId(p.userId);
             return id?.toString() ?? (typeof p.userId === "string" ? p.userId : null);
@@ -6769,6 +6905,9 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     return MachineValuationService.fillMissingProjectDisplayNumbers(rows);
   }
 
+  /** طلبات إنشاء جارية بمفتاح عدم التكرار: إعادة المحاولة أثناء الأولى تنتظرها بدل إنشاء مشروع ثانٍ. */
+  private readonly createProjectInFlight = new Map<string, ReturnType<MachineValuationService["createProjectOnce"]>>();
+
   async createProject(
     name: string,
     ctx: MvAccessContext,
@@ -6777,6 +6916,29 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     locationsRaw?: unknown,
     contactsRaw?: unknown,
     reportDataRaw?: unknown,
+    idempotencyKeyRaw?: string | null,
+  ) {
+    const key = String(idempotencyKeyRaw ?? "").trim();
+    const idempotencyKey = /^[A-Za-z0-9_-]{16,100}$/.test(key) ? key : null;
+    const args = [name, ctx, companyIdForSuperAdmin, reportTypeRaw, locationsRaw, contactsRaw, reportDataRaw] as const;
+    if (!idempotencyKey || !ctx.userId) return this.createProjectOnce(...args, null);
+    const flight = `${ctx.userId}:${idempotencyKey}`;
+    const pending = this.createProjectInFlight.get(flight);
+    if (pending) return pending;
+    const run = this.createProjectOnce(...args, idempotencyKey).finally(() => this.createProjectInFlight.delete(flight));
+    this.createProjectInFlight.set(flight, run);
+    return run;
+  }
+
+  async createProjectOnce(
+    name: string,
+    ctx: MvAccessContext,
+    companyIdForSuperAdmin: string | null | undefined,
+    reportTypeRaw: string | null | undefined,
+    locationsRaw: unknown,
+    contactsRaw: unknown,
+    reportDataRaw: unknown,
+    idempotencyKey: string | null,
   ) {
     const n = name?.trim();
     if (!n) throw new BadRequestException("Project name is required");
@@ -6812,6 +6974,40 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     const uid = ctx.userId ? tryParseObjectId(ctx.userId) : null;
 
     const db = await getMongoDb();
+    if (idempotencyKey && uid) {
+      // نفس الطلب أُعيد (انتهت المهلة والخادم كان أنشأه): يُرجع المشروع نفسه قبل حجز رقم جديد
+      const existing = await db.collection<MvProjectDoc>(MV_PROJECTS_COLLECTION).findOne({
+        companyId: resolvedCompanyId,
+        userId: uid,
+        createIdempotencyKey: idempotencyKey,
+        deletedAt: null,
+      });
+      if (existing) {
+        return {
+          _id: existing._id.toString(),
+          name: existing.name,
+          companyId: resolvedCompanyId.toString(),
+          ...toProjectSerialApiFields({
+            displayNumber: typeof existing.displayNumber === "number" ? existing.displayNumber : null,
+            referenceNumber: existing.referenceNumber ?? null,
+          }),
+          createdAt: existing.createdAt.toISOString(),
+          updatedAt: existing.updatedAt.toISOString(),
+          workflowStatus: projectWorkflowStatus(existing),
+          stage: projectStage(existing),
+          reportType: normalizeReportType(existing.reportType),
+          reportData: (existing.reportData ?? {}) as MvProjectReportData,
+          locations: existing.locations ?? [],
+          contacts: existing.contacts ?? [],
+          sheetCount: 0,
+          subProjectCount: DEFAULT_PROJECT_SUBFOLDERS.length,
+          createdByUserId: uid.toString(),
+          createdByName: null,
+          inspectionAssignments: [],
+          inspectorFiles: [],
+        };
+      }
+    }
     const now = new Date();
     const reportType = normalizeReportType(reportTypeRaw);
     let locations = sanitizeProjectLocations(locationsRaw);
@@ -6911,6 +7107,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       ...(typeof displayNumber === "number" ? { displayNumber } : {}),
       ...(referenceNumber ? { referenceNumber } : {}),
       ...(uid ? { userId: uid } : {}),
+      ...(idempotencyKey ? { createIdempotencyKey: idempotencyKey } : {}),
     };
     const { insertedId } = await db.collection(MV_PROJECTS_COLLECTION).insertOne(doc);
     // مشروع جديد تمامًا: لا مجلدات سابقة، فتُدرج المجلدات الافتراضية ومجلد صور المعاينة مباشرة وبالتوازي
@@ -7017,6 +7214,38 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * عدد مشاريع الشركة الأخرى (غير المحذوفة) التي رقم تقريرها أو رقمها المرجعي يساوي ‎ref‎.
+   * تحذير فقط بلا فهرس فريد؛ يرجع العدد وحده دون أسماء المشاريع (قد لا يملك السائل حق رؤيتها).
+   */
+  async reportReferenceUsage(projectId: string, ref: string, ctx: MvAccessContext) {
+    const value = trimReferenceNumber(ref);
+    if (!value || value.length > 200) return { count: 0 };
+    const db = await getMongoDb();
+    const projects = db.collection<MvProjectDoc>(MV_PROJECTS_COLLECTION);
+    const _id = toId(projectId);
+    const project = await projects.findOne(
+      { _id, deletedAt: null },
+      { projection: { companyId: 1, userId: 1 } },
+    );
+    if (!project) throw new NotFoundException("Project not found");
+    this.assertProjectInScope(project, ctx);
+    const raw = project.companyId;
+    if (raw == null || String(raw).trim() === "") return { count: 0 };
+    const companyOid = raw instanceof ObjectId ? raw : tryParseObjectId(String(raw).trim());
+    const companyValues: unknown[] = companyOid ? [companyOid, companyOid.toHexString()] : [String(raw).trim()];
+    const count = await projects.countDocuments(
+      {
+        _id: { $ne: _id },
+        deletedAt: null,
+        companyId: { $in: companyValues },
+        $or: [{ "reportData.reportReference": value }, { referenceNumber: value }],
+      } as Filter<MvProjectDoc>,
+      { limit: 50 },
+    );
+    return { count };
+  }
+
+  /**
    * Copy reportData from source project into target project only.
    * Returns `{ empty: true }` when the source has no meaningful report data.
    * Response is intentionally lean (no heavy workspaces) so the UI does not time out.
@@ -7040,15 +7269,16 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     const targetOid = toId(targetTrim);
     const projects = db.collection<MvProjectDoc>(MV_PROJECTS_COLLECTION);
 
+    // مشروع محذوف (في سلة المحذوفات) لا يُنسخ منه ولا إليه: ‎404‎
     const source = await projects.findOne(
-      { _id: sourceOid },
+      { _id: sourceOid, deletedAt: null },
       { projection: { reportData: 1, companyId: 1, userId: 1 } },
     );
     if (!source) throw new NotFoundException("Project not found");
     this.assertProjectInScope(source, ctx);
 
     const target = await projects.findOne(
-      { _id: targetOid },
+      { _id: targetOid, deletedAt: null },
       {
         projection: {
           name: 1,
@@ -7072,19 +7302,31 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     this.assertProjectInScope(target, ctx);
 
     const reportData = sanitizeReportData(source.reportData);
+    // لا يُنسخ من المصدر رقم التقرير ولا القيمة النهائية وتفقيطها: تبقى قيم المشروع الحالي (أو تُترك فارغة).
+    // حقول «قيمة» محفوظة في ‎project.taqeem‎ خارج ‎reportData‎ فلا يمسّها الاستنساخ.
+    delete reportData.reportReference;
+    delete reportData.finalValue;
+    delete reportData.finalValueWords;
+    // الفحص على ما يأتي من المصدر فقط، قبل إعادة قيم المشروع الحالي
+    if (!hasMeaningfulSanitizedReportData(reportData)) {
+      return { ok: false as const, empty: true as const, project: null };
+    }
     const keepReference =
       trimReferenceNumber(target.referenceNumber) ||
       trimReferenceNumber(target.reportData?.reportReference);
     if (keepReference) {
       reportData.reportReference = keepReference;
     }
-    if (!hasMeaningfulSanitizedReportData(reportData)) {
-      return { ok: false as const, empty: true as const, project: null };
+    const targetFinal = target.reportData?.finalValue;
+    if (typeof targetFinal === "number" && Number.isFinite(targetFinal)) {
+      reportData.finalValue = targetFinal;
+      const words = target.reportData?.finalValueWords;
+      if (typeof words === "string" && words.trim()) reportData.finalValueWords = words;
     }
 
     const now = new Date();
     const updated = await projects.findOneAndUpdate(
-      { _id: targetOid },
+      { _id: targetOid, deletedAt: null },
       { $set: { reportData, updatedAt: now } },
       {
         returnDocument: "after",
@@ -7150,6 +7392,82 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * يرفض (403) تغيير أي حقل لا يملك المستخدم صلاحيته (‎MV_PROJECT_FIELD_GRANTS‎). يُقارن الحقل بقيمته المحفوظة
+   * بعد نفس التنظيف، فالحقل المُعاد إرساله كما هو لا يُعد تعديلًا.
+   */
+  /**
+   * مفاتيح ‎Spaces‎ الجديدة في قائمة وسائط أصل يجب أن تكون تحت مجلد صور هذا المشروع. المفتاح الموجود أصلًا
+   * في هذا الأصل أو في أصل آخر من المشروع (صور قديمة، نقل بين الأصول) يبقى مقبولًا كما هو.
+   */
+  private async assertProjectMediaKeys(db: Db, projectId: ObjectId, current: unknown, next: unknown) {
+    const known = new Set(mediaPublicIds(current));
+    const foreign = [...new Set(mediaPublicIds(next))].filter(
+      (key) => !known.has(key) && !this.inspectorSpaces.isAssetImageKeyOfProject(key, projectId.toString()),
+    );
+    if (!foreign.length) return;
+    const stored = new Set<string>();
+    const cursor = db.collection<AssetDoc>(ASSETS_COLLECTION)
+      .find({ projectId }, { projection: { images: 1, voiceNotes: 1 } });
+    for await (const asset of cursor) {
+      for (const key of mediaPublicIds(asset.images)) stored.add(key);
+      for (const key of mediaPublicIds((asset as { voiceNotes?: unknown }).voiceNotes)) stored.add(key);
+    }
+    if (foreign.some((key) => !stored.has(key))) {
+      throw new BadRequestException("مفتاح وسائط غير تابع لهذا المشروع.");
+    }
+  }
+
+  /** هل الرابط رابط عام لملف من ملفات هذا المشروع في تخزيننا؟ (دمج Word لا يجلب غيره) */
+  isProjectStorageUrl(url: string, projectId: string): boolean {
+    const key = this.inspectorSpaces.keyForPublicUrl(url);
+    return key != null && this.inspectorSpaces.isProjectKey(key, projectId);
+  }
+
+  private assertProjectFieldGrants(
+    current: MvProjectDoc,
+    $set: Record<string, unknown>,
+    grants: readonly string[],
+  ) {
+    const storedReportData = (): MvProjectReportData => {
+      const stored = sanitizeReportData(
+        current.reportData && typeof current.reportData === "object" ? current.reportData : {},
+      );
+      if (!trimReferenceNumber(stored.reportReference)) {
+        const keep =
+          trimReferenceNumber(current.reportData?.reportReference) || trimReferenceNumber(current.referenceNumber);
+        if (keep) stored.reportReference = keep;
+      }
+      return stored;
+    };
+    const before = (field: string): unknown => {
+      switch (field) {
+        case "workflowStatus": return projectWorkflowStatus(current);
+        case "stage": return projectStage(current);
+        case "name": return sanitizeOptionalText(current.name, 220);
+        case "reportType": return projectReportType(current);
+        case "reportData": return storedReportData();
+        default: return (current as unknown as Record<string, unknown>)[field] ?? null;
+      }
+    };
+    const denied = Object.keys($set).filter((field) => {
+      const allowed = MV_PROJECT_FIELD_GRANTS[field];
+      if (!allowed || allowed.some((grant) => grants.includes(grant))) return false;
+      return stableJson($set[field] ?? null) !== stableJson(before(field));
+    });
+    if (denied.length) {
+      // حفظ شاشة كاملة (فيها حقل مسموح له به) أعاد إرسال حقل غير مسموح بقيمة قديمة:
+      // غالبًا غيّره زميل بعد فتح الصفحة، وليس تعديلًا مقصودًا.
+      const savesAllowedField = Object.keys($set).some((field) =>
+        MV_PROJECT_FIELD_GRANTS[field]?.some((grant) => grants.includes(grant)),
+      );
+      if (savesAllowedField) {
+        throw new ForbiddenException("البيانات اتغيرت من مستخدم آخر، حدّث الصفحة");
+      }
+      throw new ForbiddenException(`ليس لديك صلاحية لتعديل: ${denied.join("، ")}`);
+    }
+  }
+
   async updateProject(
     id: string,
     ctx: MvAccessContext,
@@ -7169,6 +7487,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       clientDocumentsWorkspace?: unknown | null;
       sceCertificateWorkspace?: unknown | null;
     } | null,
+    /** صلاحيات المستخدم في المنتج (‎null‎ = كل الصلاحيات). بلا هذا المعامل: استدعاء داخلي لا يُفحص. */
+    fieldAccess?: { grants: readonly string[] | null },
   ) {
     const db = await getMongoDb();
     const _id = toId(id);
@@ -7310,6 +7630,10 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
 
     if (Object.keys($set).length === 1) {
       throw new BadRequestException("No project fields to update");
+    }
+
+    if (fieldAccess && fieldAccess.grants !== null) {
+      this.assertProjectFieldGrants(currentProject, $set, fieldAccess.grants);
     }
 
     const pipelineSet: Record<string, unknown> = Object.fromEntries(Object.entries($set).map(([key, value]) => [key, { $literal: value }]));
@@ -7702,6 +8026,135 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /* ───────── تكامل «قيمة» (taqeem/taqeem.service.ts) ───────── */
+
+  /** المشروع بعد فحص الشركة، بالحقول التي تحتاجها حزمة «قيمة» فقط. */
+  async loadTaqeemProject(projectId: string, ctx: MvAccessContext) {
+    const db = await getMongoDb();
+    return this.loadProjectLightForAccess(db, toId(projectId), ctx, {
+      name: 1,
+      referenceNumber: 1,
+      reportData: 1,
+      assetValuationSettings: 1,
+      updatedAt: 1,
+      taqeem: 1,
+    });
+  }
+
+  /**
+   * ملف PDF المعتمد لـ«قيمة»: فحص الشركة على المشروع مرة واحدة (حقل الملف فقط) ثم وثيقة الملف مرة واحدة،
+   * بدل تحميل المشروع مرتين (الخفيف ثم الكامل) وقراءة وثيقة الملف مرتين. ‎null‎ إن لم يوجد ملف معتمد.
+   */
+  /**
+   * حذف نسخة PDF «قيمة» سابقة من التخزين (Spaces أو GridFS) بعد اعتماد نسخة جديدة.
+   * مقيّد بنطاق ملف التقرير وبالمشروع نفسه: لا يمس أي ملف آخر.
+   */
+  async deleteTaqeemReportPdfFile(projectId: ObjectId, fileId: string, scope: string): Promise<number> {
+    if (!ObjectId.isValid(fileId)) return 0;
+    const db = await getMongoDb();
+    return this.deleteStoredFiles(db, {
+      _id: new ObjectId(fileId),
+      "metadata.projectId": projectId,
+      "metadata.scope": scope,
+    });
+  }
+
+  async openTaqeemReportPdf(projectId: string, ctx: MvAccessContext) {
+    const db = await getMongoDb();
+    const project = await this.loadProjectLightForAccess(db, toId(projectId), ctx, { "taqeem.reportPdf": 1 });
+    const pdf = project.taqeem?.reportPdf;
+    if (!pdf?.fileId || !ObjectId.isValid(pdf.fileId)) return null;
+    const file = await this.getStoredFileDoc(db, project._id, new ObjectId(pdf.fileId)).catch((error: unknown) => {
+      if (error instanceof NotFoundException) return null;
+      throw error;
+    });
+    if (!file) return null;
+    return { pdf, stream: await this.openStoredProjectFileStream(db, file) };
+  }
+
+  /** نطاق المشاريع المرئية للمستخدم — نفس شروط ‎listProjects‎. */
+  taqeemProjectsFilter(ctx: MvAccessContext): Filter<MvProjectDoc> {
+    if (ctx.isSuperAdmin) return { deletedAt: null } as Filter<MvProjectDoc>;
+    if (!ctx.userId) throw new UnauthorizedException("يجب تسجيل الدخول لعرض مشاريع التقييم.");
+    if (!ctx.companyId) {
+      throw new ForbiddenException("يجب أن يكون حسابك مرتبطاً بشركة لعرض مشاريع تقييم الآلات والمعدات.");
+    }
+    return { ...this.buildProjectsVisibleToCompanyFilter(ctx.companyId), deletedAt: null } as Filter<MvProjectDoc>;
+  }
+
+  /**
+   * أصول المشروع كما تصل لصفحة «تقييم الأصول»: نفس ربط المجلدات القديمة بوثائق الأصول ونفس الحقول
+   * المعروضة (‎serializePicAsset‎) ونفس الترتيب، بلا الصور والملاحظات الصوتية.
+   */
+  async loadTaqeemAssets(projectId: ObjectId) {
+    const db = await getMongoDb();
+    const fields = { name: 1, parent: 1, parentSubProjectId: 1, projectId: 1, createdAt: 1, updatedAt: 1 };
+    const [subs, items, pics] = await Promise.all([
+      db.collection<MvSubProjectDoc>(MV_SUBPROJECTS_COLLECTION)
+        .find({ projectId }, { projection: fields }).sort({ createdAt: -1 }).toArray(),
+      db.collection<MvItemDoc>(MV_ITEMS_COLLECTION)
+        .find({ projectId }, { projection: fields }).sort({ createdAt: -1 }).toArray(),
+      // الحقول التي تُقرأ أدناه فقط (وما يحتاجه ‎serializePicAsset‎ لها): وثيقة الأصل تحمل أيضًا صف
+      // الإكسيل الأصلي وبيانات أخرى كبيرة، وقراءتها كاملة تضاعف زمن الشاشة في المشاريع الكبيرة.
+      db.collection<AssetDoc>(ASSETS_COLLECTION)
+        .find({ projectId, ...MV_PHOTO_FOLDER_FILTER }, { projection: TAQEEM_ASSET_PROJECTION }).toArray(),
+    ]);
+    const folders = [...subs, ...items] as unknown as MvSubProjectMongoDoc[];
+    const picByKey = new Map<string, PicAssetMongoDoc>();
+    for (const pic of pics as PicAssetMongoDoc[]) picByKey.set(picMatchKeyForPicDoc(pic), pic);
+    const folderKeys = new Set<string>();
+    const rows: Array<{ _id: string; parent: string | null; name: string; pic: PicAssetMongoDoc | null; updated: number }> = [];
+    for (const folder of folders) {
+      const key = picMatchKeyForMvSub(folder);
+      if (key) folderKeys.add(key);
+      rows.push({
+        _id: folder._id.toString(),
+        parent: getParentIdFromDoc(folder)?.toString() ?? null,
+        name: String(folder.name ?? ""),
+        pic: (key ? picByKey.get(key) : undefined) ?? null,
+        updated: new Date(folder.updatedAt ?? 0).getTime() || 0,
+      });
+    }
+    for (const pic of pics as PicAssetMongoDoc[]) {
+      if (folderKeys.has(picMatchKeyForPicDoc(pic))) continue;
+      rows.push({
+        _id: pic._id.toString(),
+        parent: pic.parent?.toString() ?? null,
+        name: picAssetDisplayName(pic),
+        pic,
+        updated: new Date(pic.updatedAt ?? 0).getTime() || 0,
+      });
+    }
+    rows.sort((a, b) => b.updated - a.updated);
+
+    const seen = new Set<string>();
+    const assets = [];
+    for (const row of rowsUnderPhotosRoot(rows)) {
+      if (!row.pic || seen.has(row.pic._id.toString())) continue;
+      seen.add(row.pic._id.toString());
+      const view = serializePicAsset(row.pic);
+      assets.push({
+        assetId: view._id,
+        subProjectId: row._id,
+        name: view.name?.trim() || row.name,
+        writtenDescription: view.writtenDescription,
+        condition: view.condition,
+        quantity: view.quantity,
+        brand: view.brand,
+        model: view.model,
+        manufactureYear: view.manufactureYear,
+        kilometersDriven: view.kilometersDriven,
+        asset_location: view.asset_location,
+        newAssetLocation: view.newAssetLocation,
+        assetType: view.assetType,
+        isPresent: view.isPresent,
+        valuation: view.valuation,
+        taqeem: row.pic.taqeem ?? null,
+      });
+    }
+    return assets;
+  }
+
   private inspectorDownloadApiPath(projectId: string, entryId: string): string {
     return `/api/mv/projects/${projectId}/inspectorFiles/${encodeURIComponent(entryId)}/download`;
   }
@@ -7755,7 +8208,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async listInspectorFiles(projectId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const _id = toId(projectId);
-    const project = await this.loadProjectForAccess(db, _id, ctx);
+    const project = await this.loadProjectLightForAccess(db, _id, ctx, { inspectorFiles: 1 });
     const files = normalizeInspectorFilesArray(project.inspectorFiles);
     return {
       files: files.map(serializeInspectorFileForClient),
@@ -7765,7 +8218,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async listProjectInspectors(projectId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const _id = toId(projectId);
-    const project = await this.loadProjectForAccess(db, _id, ctx);
+    const project = await this.loadProjectLightForAccess(db, _id, ctx);
     const companyObjectId =
       tryCoerceToObjectId(project.companyId) ??
       (ctx.companyId ? tryParseObjectId(ctx.companyId) : null);
@@ -7805,7 +8258,17 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async listSystemInspectors(projectId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const _id = toId(projectId);
-    await this.loadProjectForAccess(db, _id, ctx);
+    const project = await this.loadProjectLightForAccess(db, _id, ctx, { inspectionAssignments: 1 });
+    // البريد والجوال وآخر دخول: لمدير الشركة ومدير النظام عن الكل، ولغيرهما عن المعاين المعيَّن على هذا المشروع
+    // (وعن المستخدم نفسه). الباقي يرى الاسم والمدن فقط.
+    const seesAllContacts = ctx.isSuperAdmin || ctx.userRole === "company_admin";
+    const assignedInspectorIds = new Set(
+      (Array.isArray(project.inspectionAssignments) ? project.inspectionAssignments : [])
+        .map((assignment) => String(assignment?.inspectorUserId ?? "").trim())
+        .filter(Boolean),
+    );
+    const showsContacts = (userId: string) =>
+      seesAllContacts || assignedInspectorIds.has(userId) || (!!ctx.userId && ctx.userId === userId);
 
     const { users, userProfiles } = getAuthCollections(db);
     const inspectorFilter = {
@@ -7871,17 +8334,19 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         const displayName =
           sanitizeOptionalText(rawUser.name, 160) ||
           optionalProfileText(profile, ["displayName", "fullName", "name", "inspectorName"], 160);
+        const contacts = showsContacts(u._id.toString());
         return {
           id: u._id.toString(),
-          username: String(u.username ?? ""),
+          // اسم الدخول غالبًا رقم الجوال: يُخفى مع وسائل التواصل
+          username: contacts ? String(u.username ?? "") : "",
           displayName: displayName || null,
-          email: u.email ?? profile?.email ?? null,
-          phone: u.phone ?? profile?.phone ?? null,
+          email: contacts ? u.email ?? profile?.email ?? null : null,
+          phone: contacts ? u.phone ?? profile?.phone ?? null : null,
           city: profileCity ?? serviceCities[0] ?? null,
           region: optionalProfileText(profile, ["region", "regionName"], 120),
           serviceCities,
           lastLoginAt:
-            rawUser.lastLoginAt instanceof Date && !Number.isNaN(rawUser.lastLoginAt.getTime())
+            contacts && rawUser.lastLoginAt instanceof Date && !Number.isNaN(rawUser.lastLoginAt.getTime())
               ? rawUser.lastLoginAt.toISOString()
               : null,
           isPhoneVerified: rawUser.isPhoneVerified === true,
@@ -8103,7 +8568,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     }
     const db = await getMongoDb();
     const _id = toId(projectId);
-    await this.loadProjectForAccess(db, _id, ctx);
+    await this.loadProjectLightForAccess(db, _id, ctx);
     const now = new Date();
     const res = await db.collection<MvProjectDoc>(MV_PROJECTS_COLLECTION).updateOne(
       { _id, "inspectorFiles.id": fileId.trim() },
@@ -8229,7 +8694,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async deleteProject(id: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const _id = toId(id);
-    await this.loadProjectForAccess(db, _id, ctx);
+    await this.loadProjectLightForAccess(db, _id, ctx);
     const deletedAt = new Date();
     const purgeAt = addArchiveYears(deletedAt, 1);
     const result = await db.collection<MvProjectDoc>(MV_PROJECTS_COLLECTION).updateOne(
@@ -8740,7 +9205,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
         if (!image || typeof image !== "object" || image instanceof ObjectId) continue;
         const ref = image as { publicId?: unknown; url?: unknown };
         if (typeof ref.publicId === "string" && typeof ref.url === "string" &&
-          ref.url === this.inspectorSpaces.publicUrlForKey(ref.publicId)) imageKeys.add(ref.publicId);
+          ref.url === this.inspectorSpaces.publicUrlForKey(ref.publicId) &&
+          this.inspectorSpaces.isAssetImageKeyOfProject(ref.publicId, projectId.toString())) imageKeys.add(ref.publicId);
       }
     }
     for (const key of imageKeys) await this.inspectorSpaces.deleteObject(key);
@@ -8768,7 +9234,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     if (!n) throw new BadRequestException("Sub-project name is required");
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
 
     const parentId =
       parentSubProjectId && parentSubProjectId.trim().length > 0
@@ -8926,7 +9392,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async listSubProjectDetails(projectId: string, rawIds: string[], ctx: MvAccessContext) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
 
     const ids = Array.from(new Set(rawIds))
       .filter((id) => ObjectId.isValid(id))
@@ -9152,7 +9618,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async getSubProject(projectId: string, subId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     const sid = toId(subId);
     if (ctx.userRole === "inspector") {
       await this.assertInspectorAccessToFolderId(db, pid, sid, ctx);
@@ -9366,7 +9832,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     const db = await getMongoDb();
     const pid = toId(projectId);
     const sid = toId(subId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     if (ctx.userRole === "inspector") {
       await this.assertInspectorAccessToFolderId(db, pid, sid, ctx);
     }
@@ -9709,6 +10175,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     let validMediaNoop = false;
     if (b.images !== undefined) {
       const nextImages = normalizePicAssetMediaArrayForPatch(b.images as unknown, "images");
+      await this.assertProjectMediaKeys(db, pid, pic.images, nextImages);
       const reconciled = reconcileCategorizedPicAssetImagesPatch(pic.images, nextImages);
       if (reconciled) {
         validMediaNoop = true;
@@ -9731,21 +10198,55 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       validMediaNoop = true;
       if (applied.changed) $set.images = applied.next as never;
     }
+    let $pullImages: Record<string, unknown> | null = null;
+    let removedImagesNext: unknown;
+    if (b.removeImages !== undefined && b.images === undefined) {
+      const keys = new Set(
+        (Array.isArray(b.removeImages) ? b.removeImages : [])
+          .filter((key): key is string => typeof key === "string" && key.trim().length > 0 && key.length <= 2048)
+          .slice(0, 1000),
+      );
+      if (!keys.size) throw new BadRequestException("removeImages مطلوب.");
+      removedImagesNext = imagesWithoutKeys(pic.images, keys);
+      if (stableJson(removedImagesNext) === stableJson(pic.images ?? null)) {
+        validMediaNoop = true; // حُذفت سابقًا (من تبويب آخر مثلًا)
+      } else {
+        $pullImages = pullImagesByKeys(pic.images, keys);
+        // بيانات قديمة بعناصر نصية: الاستبدال الكامل كما كان
+        if (!$pullImages) $set.images = removedImagesNext as never;
+      }
+    }
     if (b.voiceNotes !== undefined) {
       $set.voiceNotes = normalizePicAssetMediaArrayForPatch(
         b.voiceNotes as unknown,
         "voiceNotes",
       ) as never;
+      await this.assertProjectMediaKeys(db, pid, pic.voiceNotes, $set.voiceNotes);
     }
+    let $unsetValuation: string[] = [];
     if (b.valuation !== undefined) {
-      $set.valuation = sanitizeOpaqueJsonObjectForPersist(
+      const nextValuation = sanitizeOpaqueJsonObjectForPersist(
         b.valuation,
         "valuation",
         MV_ASSET_VALUATION_MAX_JSON_CHARS,
       );
+      const baseValuation =
+        b.valuationBase != null
+          ? sanitizeOpaqueJsonObjectForPersist(b.valuationBase, "valuationBase", MV_ASSET_VALUATION_MAX_JSON_CHARS)
+          : null;
+      const storedValuation = (pic as { valuation?: unknown }).valuation;
+      if (baseValuation && nextValuation && isPlainJsonObject(storedValuation)) {
+        // الشاشة أرسلت ما عرفته: يُحفظ ما غيّرته فقط (‎valuation.x.specs‎ من «قيمة» لا يُمسح)
+        const ops = valuationMergeOps(storedValuation, baseValuation, nextValuation);
+        Object.assign($set, ops.set);
+        $unsetValuation = ops.unset;
+        if (!Object.keys(ops.set).length && !ops.unset.length) validMediaNoop = true;
+      } else {
+        $set.valuation = nextValuation;
+      }
     }
 
-    if (Object.keys($set).length === 0 && !validMediaNoop) {
+    if (Object.keys($set).length === 0 && !$unsetValuation.length && !$pullImages && !validMediaNoop) {
       throw new BadRequestException("No valid fields to update");
     }
     /** ‎rawData‎ لقطة إكسل العميل — أي تحديث لبيانات الأصل يبقى في الجذر فقط. */
@@ -9763,24 +10264,31 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     // A repeated report selection is a successful idempotent request. Avoid
     // changing updatedAt or triggering a database change event for an unchanged asset.
     let nextPic = pic as PicAssetMongoDoc | null;
-    if (Object.keys($set).length > 0) {
+    if (Object.keys($set).length > 0 || $unsetValuation.length > 0 || $pullImages) {
       // الصور/الملاحظات الصوتية التي اختفت من القائمة تُنقل إلى السلة بموضعها داخل الأصل.
       for (const field of ["images", "voiceNotes"] as const) {
         if ($set[field] === undefined) continue;
         await this.trashRemovedPicAssetMedia(db, ctx, project, pic as PicAssetMongoDoc, field, $set[field]);
       }
+      if ($pullImages) {
+        await this.trashRemovedPicAssetMedia(db, ctx, project, pic as PicAssetMongoDoc, "images", removedImagesNext);
+      }
       $set.isAssetFolder = true;
       $set.updatedAt = now;
       nextPic = (await pa.findOneAndUpdate(
         { _id: picId, projectId: pid, ...MV_PHOTO_FOLDER_FILTER },
-        { $set },
+        {
+          $set,
+          ...($unsetValuation.length ? { $unset: Object.fromEntries($unsetValuation.map((key) => [key, ""])) } : {}),
+          ...($pullImages ? { $pull: $pullImages } : {}),
+        } as UpdateFilter<PicAssetMongoDoc>,
         { returnDocument: "after" },
       )) as PicAssetMongoDoc | null;
     }
     if (!nextPic) throw new NotFoundException("photo folder asset not found");
 
     // مزامنة includeInReport على مرايا GridFS حتى يحترم إعداد التقرير ودمج Word التحديد
-    if (b.images !== undefined || b.imageReportSelections !== undefined) {
+    if (b.images !== undefined || b.imageReportSelections !== undefined || $pullImages) {
       await syncGridFsIncludeInReportFromPicImages(
         db,
         pid,
@@ -9963,7 +10471,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   ) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     const sid = toId(sheetId);
     const sheet = await db.collection<MvSheetDoc>(MV_SHEETS_COLLECTION).findOne({
       _id: sid,
@@ -10084,7 +10592,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   ) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
 
     const columnKey = sanitizeTextInput(body.columnKey ?? "");
     if (columnKey && (columnKey.includes(".") || columnKey.includes("$"))) {
@@ -10462,7 +10970,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async listValuationExcelFiles(projectId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
 
     const files = await db
       .collection<{
@@ -10497,7 +11005,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async getValuationExcelFileDownload(projectId: string, fileId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     const fid = toId(fileId);
     const file = await this.getStoredFileDoc(db, pid, fid);
     if (file.metadata?.scope !== MV_VALUATION_EXCEL_SCOPE) {
@@ -10569,7 +11077,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   ) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     // العقد القديم يبقى كاملاً. أمّا pagination فتقرأ snapshot ثابتًا وسريعًا؛
     // صور PicAsset القديمة تصل للواجهة عبر subproject-details بلا تعديل المجموعة أثناء التصفح.
     if (page == null) await runAssetImageBackfill(db, pid);
@@ -10660,7 +11168,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   ) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    const project = await this.loadProjectForAccess(db, pid, ctx);
+    const project = await this.loadProjectLightForAccess(db, pid, ctx, { name: 1 });
     const downloadId =
       typeof requestedDownloadId === "string" && /^[a-zA-Z0-9-]{8,80}$/.test(requestedDownloadId)
         ? requestedDownloadId
@@ -10982,7 +11490,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
 
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
 
     const picAssetFolderId =
       typeof picAssetFolderIdInput === "string" && picAssetFolderIdInput.trim()
@@ -11076,7 +11584,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
 
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
 
     const col = db.collection<{
       _id: ObjectId;
@@ -11379,7 +11887,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
 
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
 
     const col = db.collection<{ _id: ObjectId; metadata?: MvStoredFileMetadata }>(MV_FILES_FILES_COLLECTION);
     const now = new Date();
@@ -11759,7 +12267,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     if (!ctx.userId || ctx.userRole === "inspector") throw new ForbiddenException("غير مصرح باستيراد صور المشاريع.");
     const db = await getMongoDb();
     const targetId = toId(targetProjectId);
-    const target = await this.loadProjectForAccess(db, targetId, ctx);
+    const target = await this.loadProjectLightForAccess(db, targetId, ctx);
     if (!target.companyId) return [];
     const projectRows = await db.collection<MvProjectDoc>(MV_PROJECTS_COLLECTION)
       .find({ ...this.buildProjectsVisibleToCompanyFilter(String(target.companyId)), _id: { $ne: targetId }, deletedAt: null })
@@ -11860,8 +12368,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     if (targetId.equals(sourceId)) throw new BadRequestException("اختر مشروعاً آخر للاستيراد.");
     const db = await getMongoDb();
     const [target, source] = await Promise.all([
-      this.loadProjectForAccess(db, targetId, ctx),
-      this.loadProjectForAccess(db, sourceId, ctx),
+      this.loadProjectLightForAccess(db, targetId, ctx),
+      this.loadProjectLightForAccess(db, sourceId, ctx),
     ]);
     if (!source.companyId || !target.companyId || String(source.companyId) !== String(target.companyId)) {
       throw new ForbiddenException("يمكن الاستيراد بين مشاريع الشركة نفسها فقط.");
@@ -11956,7 +12464,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     if (!job || job.targetProjectId !== targetProjectId || !ctx.userId || job.userId !== ctx.userId) {
       throw new NotFoundException("عملية الاستيراد غير موجودة.");
     }
-    await this.loadProjectForAccess(await getMongoDb(), toId(targetProjectId), ctx);
+    await this.loadProjectLightForAccess(await getMongoDb(), toId(targetProjectId), ctx);
     return job;
   }
 
@@ -12224,7 +12732,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async getProjectFileDownload(projectId: string, fileId: string, ctx: MvAccessContext) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     const fid = toId(fileId);
     const file = await this.getStoredFileDoc(db, pid, fid);
 
@@ -12325,7 +12833,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
   async listSheets(projectId: string, ctx: MvAccessContext, subProjectId?: string) {
     const db = await getMongoDb();
     const pid = toId(projectId);
-    await this.loadProjectForAccess(db, pid, ctx);
+    await this.loadProjectLightForAccess(db, pid, ctx);
     const filter: Record<string, unknown> = { projectId: pid };
     if (subProjectId) filter.subProjectId = toId(subProjectId);
     else filter.subProjectId = { $exists: false };
@@ -12391,7 +12899,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     const _id = toId(id);
     const s = await db.collection<MvSheetDoc>(MV_SHEETS_COLLECTION).findOne({ _id });
     if (!s) throw new NotFoundException("Sheet not found");
-    await this.loadProjectForAccess(db, s.projectId, ctx);
+    await this.loadProjectLightForAccess(db, s.projectId, ctx);
 
     const rows =
       s.rowValues && s.rowValues.length > 0
@@ -12429,10 +12937,24 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     },
     ctx: MvAccessContext,
   ) {
-    if (!body.name?.trim()) throw new BadRequestException("Sheet name required");
+    // مدخلات غير صحيحة: ‎400‎ لا ‎500‎
+    if (typeof body.name !== "string" || !body.name.trim()) throw new BadRequestException("Sheet name required");
+    if (typeof body.projectId !== "string") throw new BadRequestException("projectId required");
+    if (body.subProjectId != null && typeof body.subProjectId !== "string") throw new BadRequestException("Invalid subProjectId");
+    if (body.headers != null && !Array.isArray(body.headers)) throw new BadRequestException("Invalid headers");
+    if (body.rows != null && !Array.isArray(body.rows)) throw new BadRequestException("Invalid rows");
     const db = await getMongoDb();
     const projectOid = toId(body.projectId);
-    await this.loadProjectForAccess(db, projectOid, ctx);
+    await this.loadProjectLightForAccess(db, projectOid, ctx);
+    // المجلد الفرعي لازم يكون تبع نفس المشروع
+    if (body.subProjectId) {
+      const subOid = toId(body.subProjectId);
+      const owned =
+        (await db.collection(MV_SUBPROJECTS_COLLECTION).findOne({ _id: subOid, projectId: projectOid }, { projection: { _id: 1 } })) ??
+        (await db.collection(MV_ITEMS_COLLECTION).findOne({ _id: subOid, projectId: projectOid }, { projection: { _id: 1 } })) ??
+        (await db.collection(ASSETS_COLLECTION).findOne({ _id: subOid, projectId: projectOid, ...MV_PHOTO_FOLDER_FILTER }, { projection: { _id: 1 } }));
+      if (!owned) throw new NotFoundException("Sub-project not found");
+    }
     const now = new Date();
     const headers = body.headers || [];
     const rowValues = recordsToRowValues(headers, body.rows || []);
@@ -12484,7 +13006,7 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     const _id = toId(id);
     const existingSheet = await db.collection<MvSheetDoc>(MV_SHEETS_COLLECTION).findOne({ _id });
     if (!existingSheet) throw new NotFoundException("Sheet not found");
-    await this.loadProjectForAccess(db, existingSheet.projectId, ctx);
+    await this.loadProjectLightForAccess(db, existingSheet.projectId, ctx);
     const now = new Date();
     const $set: Record<string, unknown> = { updatedAt: now };
     const $unset: Record<string, "" | 1> = {};

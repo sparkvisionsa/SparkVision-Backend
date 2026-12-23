@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { GridFSBucket, ObjectId } from "mongodb";
 import { randomUUID } from "node:crypto";
 import { getMongoDb } from "../server/mongodb";
@@ -14,6 +14,8 @@ type Job = { _id: string; projectId: ObjectId; userId: string; companyId: string
   sourceIds: string[]; plans: Record<string, number>; status: "pending" | "done" | "cancelled"; label: string; updatedAt: Date };
 const JOBS = "mv_attachment_uploads";
 const validKey = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9-]{16,100}$/.test(value);
+/** مهمة معلّقة بلا أي تحديث لمدة ‎30‎ دقيقة تُعدّ منتهية: لا تمنع تصدير التقرير. */
+const PENDING_STALE_MS = 30 * 60_000;
 
 @Injectable()
 export class AttachmentUploadService {
@@ -30,6 +32,18 @@ export class AttachmentUploadService {
     if (!job) throw new NotFoundException("Attachment upload not found");
     if (job.status === "cancelled") throw new BadRequestException("Attachment upload was cancelled");
     return { db, pid, job };
+  }
+  /**
+   * صلاحية الرفع لحقل المهمة كما حُفظ عند بدئها، لا كما يقول المتصفح (‎?permissionScope‎).
+   * ‎grants = null‎: كل الصلاحيات. مهمة غير موجودة تُترك لـ ‎job()‎ (404).
+   */
+  async assertJobGrant(id: string, grants: readonly string[] | null) {
+    if (grants === null || !validKey(id)) return;
+    const db = await getMongoDb();
+    const job = await db.collection<Job>(JOBS).findOne({ _id: id }, { projection: { field: 1 } });
+    if (!job) return;
+    const needed = job.field === "valuationAccountingWorkspace" ? "valuation.upload" : "asset_media.upload";
+    if (!grants.includes(needed)) throw new ForbiddenException("ليس لديك صلاحية لتنفيذ هذا الإجراء داخل هذا النظام.");
   }
   async begin(projectId: string, id: string, body: { field?: unknown; sourceIds?: unknown; label?: unknown }, ctx: MvAccessContext) {
     const { db, pid } = await this.context(projectId, ctx);
@@ -53,6 +67,8 @@ export class AttachmentUploadService {
   }
   private async storeFile(projectId: string, id: string, fileId: ObjectId, file: Express.Multer.File) {
     const db = await getMongoDb(), pid = new ObjectId(projectId);
+    // مهمة نشطة: كل صفحة تجدد ‎updatedAt‎ فلا تُعدّ منتهية أثناء رفع طويل
+    await db.collection<Job>(JOBS).updateOne({ _id: id, status: "pending" }, { $set: { updatedAt: new Date() } });
     const collection = db.collection(MV_FILES_FILES_COLLECTION);
     if (!await collection.findOne({ _id: fileId, "metadata.projectId": pid })) {
       // A database lease spans storage upload and its receipt, including multiple API instances.
@@ -161,7 +177,9 @@ export class AttachmentUploadService {
   async pending(projectId: string, ctx: MvAccessContext) {
     await this.mv.assertAttachmentAccess(projectId, ctx, true);
     const db = await getMongoDb(), pid = new ObjectId(projectId);
-    return db.collection<Job>(JOBS).find({ projectId: pid, status: "pending" }).project({ _id: 1, label: 1 }).toArray();
+    return db.collection<Job>(JOBS)
+      .find({ projectId: pid, status: "pending", updatedAt: { $gte: new Date(Date.now() - PENDING_STALE_MS) } })
+      .project({ _id: 1, label: 1 }).toArray();
   }
   async assertReady(projectId: string, ctx: MvAccessContext) {
     if ((await this.pending(projectId, ctx)).length) throw new ConflictException("انتظر اكتمال تحويل المرفقات وحفظها قبل تصدير التقرير.");

@@ -1,5 +1,7 @@
 import { Injectable, BadRequestException } from "@nestjs/common";
 import * as ExcelJS from "exceljs";
+import { isLikelyLegacyXlsBuffer } from "../assets/asset-import.utils";
+import { uniqueHeaders } from "./unique-headers";
 import type {
   MvCellStyle,
   MvColumnFormatKind,
@@ -132,6 +134,12 @@ export class FileParserService {
     buffer: Buffer,
     fileName: string,
   ): Promise<ParsedFileResult> {
+    // ملف Excel القديم (.xls، تنسيق OLE) غير مدعوم: رسالة واضحة ‎400‎ بدل خطأ خادم
+    if (isLikelyLegacyXlsBuffer(buffer)) {
+      throw new BadRequestException(
+        "ملفات Excel القديمة (.xls) غير مدعومة. افتح الملف في Excel واحفظه بصيغة .xlsx ثم ارفعه مرة أخرى.",
+      );
+    }
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(buffer as unknown as ExcelJS.Buffer);
 
@@ -153,6 +161,10 @@ export class FileParserService {
       });
 
       if (headers.length === 0) return;
+      // عنوان مكرر ← «العنوان (2)» حتى لا يمسح عمودًا آخر في الصف
+      uniqueHeaders(headers).forEach((header, idx) => {
+        headers[idx] = header;
+      });
 
       const columnWidths = headers.map((_, idx) =>
         excelWidthToPx(worksheet.getColumn(idx + 1).width),
@@ -241,7 +253,7 @@ export class FileParserService {
     }
 
     const delimiter = lines[0].includes("\t") ? "\t" : ",";
-    const headers = lines[0].split(delimiter).map((h) => h.trim().replace(/^"|"$/g, ""));
+    const headers = uniqueHeaders(lines[0].split(delimiter).map((h) => h.trim().replace(/^"|"$/g, "")));
 
     const rows: Record<string, string | number | null>[] = [];
     for (let i = 1; i < lines.length; i++) {
@@ -289,7 +301,7 @@ export class FileParserService {
       const splitter = tabularLines[0].includes("\t")
         ? "\t"
         : /\s{2,}/;
-      const headers = tabularLines[0].split(splitter).map((h: string) => h.trim()).filter(Boolean);
+      const headers = uniqueHeaders(tabularLines[0].split(splitter).map((h: string) => h.trim()).filter(Boolean));
 
       const rows: Record<string, string | number | null>[] = [];
       for (let i = 1; i < tabularLines.length; i++) {
@@ -343,7 +355,7 @@ export class FileParserService {
     const tabularLines = lines.filter((l) => l.includes("\t"));
 
     if (tabularLines.length > 1) {
-      const headers = tabularLines[0].split("\t").map((h) => h.trim()).filter(Boolean);
+      const headers = uniqueHeaders(tabularLines[0].split("\t").map((h) => h.trim()).filter(Boolean));
       const rows: Record<string, string | number | null>[] = [];
       for (let i = 1; i < tabularLines.length; i++) {
         const values = tabularLines[i].split("\t").map((v) => v.trim());

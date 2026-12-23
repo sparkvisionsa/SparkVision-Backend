@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { Request, Response } from "express";
 import { getMongoDb } from "@/server/mongodb";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 import { DigitalOceanSpacesService } from "@/machine-valuation/digitalocean-spaces.service";
 import { Queue, UnrecoverableError } from "bullmq";
 import IORedis from "ioredis";
@@ -143,10 +144,14 @@ export class HelperToolsRecordingsService implements OnModuleInit, OnModuleDestr
   constructor(@Inject(DigitalOceanSpacesService) private readonly spaces: DigitalOceanSpacesService) {}
 
   onModuleInit() {
-    this.timer = setInterval(() => void this.cleanup(), 3600_000);
-    this.timer.unref();
-    void this.ensureIndexes();
-    void this.cleanup();
+    if (skipStartupMaintenance()) {
+      this.logger.log("startup maintenance skipped (MV_SKIP_STARTUP_MAINTENANCE=1): recording indexes, hourly cleanup");
+    } else {
+      this.timer = setInterval(() => void this.cleanup(), 3600_000);
+      this.timer.unref();
+      void this.ensureIndexes();
+      void this.cleanup();
+    }
     if (process.env.REDIS_URL) {
       const connection = new IORedis(process.env.REDIS_URL, {
         maxRetriesPerRequest: null,

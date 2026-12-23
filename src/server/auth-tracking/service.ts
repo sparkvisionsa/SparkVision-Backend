@@ -1,6 +1,7 @@
 import type { Db, Filter } from "mongodb";
 import { GridFSBucket, ObjectId } from "mongodb";
 import type { Request } from "express";
+import { timed } from "@/common/request-timing";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -1131,6 +1132,15 @@ async function resolveGuestAccessStatus(
     guestAttempts.findOne({ identityId }),
     blockedEntities.findOne({ entityType: "identity", entityId: identityId }),
   ]);
+  return guestAccessStatusOf(attemptDoc, Boolean(blockedIdentity), config);
+}
+
+/** نفس ‎resolveGuestAccessStatus‎ من قراءات تمت بالفعل (سياق الطلب يقرأ نفس الوثيقتين). */
+function guestAccessStatusOf(
+  attemptDoc: { attemptCount?: number } | null,
+  isBlocked: boolean,
+  config: AdminConfigDoc
+): GuestAccessStatus {
   const attemptsUsed = attemptDoc?.attemptCount ?? 0;
   const limit = config.guestAttemptLimit;
   const attemptsRemaining = Math.max(limit - attemptsUsed, 0);
@@ -1139,7 +1149,7 @@ async function resolveGuestAccessStatus(
     attemptsUsed,
     attemptsRemaining,
     registrationRequired: config.registrationRequired,
-    isBlocked: Boolean(blockedIdentity),
+    isBlocked,
   };
 }
 
@@ -1383,8 +1393,9 @@ export async function handleSessionPayload(
 }
 
 export async function getSessionSnapshot(request: Request) {
-  const context = await resolveRequestContext(request);
-  const guestAccess = await resolveGuestAccessStatus(context.identityId, context.config);
+  const context = await timed("me.context", () => resolveRequestContext(request));
+  // سياق الطلب قرأ للتو محاولات الزائر والحظر لنفس الهوية: لا حاجة لقراءتهما مرة ثانية.
+  const guestAccess = guestAccessStatusOf(context.guestAttempts, context.isIdentityBlocked, context.config);
   return {
     context,
     payload: {

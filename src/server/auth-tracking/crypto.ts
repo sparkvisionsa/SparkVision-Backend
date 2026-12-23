@@ -16,6 +16,11 @@ export function randomId() {
   return new ObjectId().toString();
 }
 
+/** رمز ‎sv_csrf‎ جديد: ‎32‎ بايت عشوائية آمنة (‎base64url‎)، لا ‎ObjectId‎ يمكن تخمين جزء منه. */
+export function randomCsrfToken() {
+  return crypto.randomBytes(32).toString("base64url");
+}
+
 export function sha256(value: string) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }

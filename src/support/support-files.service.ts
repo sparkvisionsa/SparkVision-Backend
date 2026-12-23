@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { Response } from "express";
 import type { Request } from "express";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 import { SupportService, type SupportFile } from "./support.service";
 import { idSchema, type SupportActor } from "./support.types";
 
@@ -48,6 +49,10 @@ export class SupportFilesService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(SupportFilesService.name);
   constructor(private readonly support: SupportService) {}
   onModuleInit() {
+    if (skipStartupMaintenance()) {
+      this.logger.log("startup maintenance skipped (MV_SKIP_STARTUP_MAINTENANCE=1): support uploads hourly cleanup");
+      return;
+    }
     this.timer = setInterval(() => void this.cleanup(), 3600_000);
     this.timer.unref();
     void this.cleanup();

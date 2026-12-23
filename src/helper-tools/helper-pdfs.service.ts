@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { getMongoDb } from "@/server/mongodb";
 import type { HelperActor } from "./helper-tools.types";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 const COLLECTION = "helper_saved_pdfs";
 const COUNTERS = "helper_saved_pdf_counters";
@@ -49,7 +50,7 @@ export class HelperPdfsService {
   private async db() {
     const db = await getMongoDb();
     if (!this.ready) {
-      this.ready = db.collection<SavedPdf>(COLLECTION)
+      this.ready = skipStartupMaintenance() ? Promise.resolve() : db.collection<SavedPdf>(COLLECTION)
         .createIndex({ scopeKey: 1, sequence: -1 }, { unique: true })
         .then(() => undefined)
         .catch(error => { this.ready = undefined; throw error; });

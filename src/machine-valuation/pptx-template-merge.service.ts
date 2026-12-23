@@ -1,3 +1,4 @@
+import { formatFinalValueNumber } from "./final-value-format";
 import { BadRequestException, Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { Response } from "express";
 import * as fs from "fs";
@@ -221,10 +222,8 @@ function coerceFiniteNumber(value: unknown): number | null {
 function formatFinalValueAmount(value: unknown): string {
   const amount = coerceFiniteNumber(value);
   if (amount == null) return "";
-  return new Intl.NumberFormat("en-US", {
-    maximumFractionDigits: 0,
-    useGrouping: true,
-  }).format(amount);
+  // نفس الرقم المخزّن والمرسل لـ«قيمة» (هللتان إن وُجدت هللات)
+  return formatFinalValueNumber(amount);
 }
 
 function formatFinalValueOpinion(reportData: Record<string, unknown>): string {
@@ -932,10 +931,11 @@ export class PptxTemplateMergeService {
           const msg = err instanceof Error ? err.message : String(err);
           this.logger.warn(`PowerPoint→PDF conversion failed for ${projectId}: ${msg}`);
           if (pdfOnly) {
-            throw new BadRequestException(`Could not convert the PowerPoint report to PDF: ${msg}`);
+            throw new BadRequestException("تعذر تحويل العرض إلى PDF على الخادم.");
           }
           res.setHeader("X-Pptx-Merge-Pdf", "0");
-          res.setHeader("X-Pptx-Merge-Pdf-Error", encodeURIComponent(msg.slice(0, 300)));
+          // رسالة عامة فقط؛ التفاصيل في سجل الخادم.
+          res.setHeader("X-Pptx-Merge-Pdf-Error", encodeURIComponent("تعذر تحويل العرض إلى PDF على الخادم."));
         }
       } else {
         res.setHeader(

@@ -8,6 +8,7 @@ import { getMongoDb } from "../server/mongodb";
 import type { MvAccessContext } from "./types";
 import type { DataExtractionDocument, DataExtractionField } from "./data-extraction.service";
 import { createMvTrashEntry, diffRemovedEmbeddedItems, registerMvTrashKind, trashEmbeddedRemovals } from "./mv-trash";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 const COLLECTION = "mv_data_extractions";
 const BUCKET = "mv_extraction_sources";
@@ -29,7 +30,7 @@ export class DataExtractionHistoryService {
   private async db() {
     const db = await getMongoDb();
     if (!this.ready) {
-      this.ready = db.collection(COLLECTION).createIndex({ ownerId: 1, companyId: 1, _id: -1 }).then(() => undefined).catch(error => { this.ready = undefined; throw error; });
+      this.ready = skipStartupMaintenance() ? Promise.resolve() : db.collection(COLLECTION).createIndex({ ownerId: 1, companyId: 1, _id: -1 }).then(() => undefined).catch(error => { this.ready = undefined; throw error; });
     }
     await this.ready;
     return db;

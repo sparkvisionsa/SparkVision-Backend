@@ -7,6 +7,7 @@ import type {
   IndexSpecification,
 } from "mongodb";
 import { getMongoDb } from "@/server/mongodb";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 import { authTrackingConfig } from "./config";
 import { hashPassword } from "./crypto";
 import type {
@@ -496,6 +497,8 @@ export async function ensureAuthTrackingInitialized() {
   if (!ensurePromise) {
     ensurePromise = (async () => {
       try {
+        // ‎MV_SKIP_STARTUP_MAINTENANCE=1‎ (تشغيل محلي على قاعدة الإنتاج): لا فهارس ولا ترحيلات؛ القاعدة مهيّأة أصلًا.
+        if (skipStartupMaintenance()) return;
         const db = await getMongoDb();
         await ensureIndexes(db);
         await ensureAdminConfigAndSuperAdmin(db);

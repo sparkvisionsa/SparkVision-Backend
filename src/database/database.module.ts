@@ -1,6 +1,7 @@
 import { Module } from "@nestjs/common";
 import { MongooseModule } from "@nestjs/mongoose";
 import { applyMongoDnsFromEnv } from "@/server/mongodb";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 @Module({
   imports: [
@@ -19,6 +20,8 @@ import { applyMongoDnsFromEnv } from "@/server/mongodb";
           uri,
           dbName,
           serverSelectionTimeoutMS: 30_000,
+          // ‎MV_SKIP_STARTUP_MAINTENANCE=1‎: لا ينشئ mongoose مجموعات ولا فهارس من المخططات (العملاء، القوالب).
+          ...(skipStartupMaintenance() ? { autoIndex: false, autoCreate: false } : {}),
         };
       },
     }),

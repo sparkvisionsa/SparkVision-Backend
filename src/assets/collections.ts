@@ -5,6 +5,7 @@ import type {
   AssetDoc,
   AssetImportDoc,
 } from "./types";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 export const ASSETS_COLLECTION = "assets";
 export const ASSET_IMPORTS_COLLECTION = "asset_imports";
@@ -43,6 +44,7 @@ export async function ensureAssetsCollectionsInitialized(db: Db) {
   }
 
   assetCollectionsInitPromise = (async () => {
+    if (skipStartupMaintenance()) return;
     const assets = db.collection<AssetDoc>(ASSETS_COLLECTION);
     const imports = db.collection<AssetImportDoc>(ASSET_IMPORTS_COLLECTION);
     const columnConfigs = db.collection<AssetColumnConfigDoc>(ASSET_COLUMN_CONFIGS_COLLECTION);

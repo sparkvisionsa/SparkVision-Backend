@@ -14,6 +14,7 @@ import {
   IMAGES_COLLECTION,
 } from "@/transactions/transactions-media.model";
 import { UPLOAD_OWNERS_COLLECTION, type UploadOwnerDoc } from "./upload-owners";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 /**
  * Replaces `express.static("uploads")`.
@@ -53,7 +54,7 @@ const FILE_CSP = "default-src 'none'; img-src 'self' data:; media-src 'self'; st
 let indexesReady: Promise<unknown> | null = null;
 
 function ensureLookupIndexes() {
-  indexesReady ??= getMongoDb()
+  indexesReady ??= skipStartupMaintenance() ? Promise.resolve() : getMongoDb()
     .then((db) =>
       Promise.all([
         db.collection(ATTACHMENTS_COLLECTION).createIndex({ filePath: 1 }),

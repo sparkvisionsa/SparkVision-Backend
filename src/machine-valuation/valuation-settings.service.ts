@@ -3,6 +3,7 @@ import type { ObjectId } from "mongodb";
 import { getMongoDb } from "../server/mongodb";
 import { cloneMongoSafeJson } from "./machine-valuation.service";
 import type { MvAccessContext } from "./types";
+import { skipStartupMaintenance } from "@/server/startup-maintenance";
 
 /**
  * «إعدادات التقييم» الخاصة بكل مستخدم: القوائم المنسدلة (الحالات، الفئات، أنواع الأصول)
@@ -56,7 +57,7 @@ export class ValuationSettingsService {
   private async collection() {
     const db = await getMongoDb();
     if (!this.ready) {
-      this.ready = db
+      this.ready = skipStartupMaintenance() ? Promise.resolve() : db
         .collection(COLLECTION)
         .createIndex({ ownerId: 1, companyId: 1 }, { unique: true })
         .then(() => undefined)
