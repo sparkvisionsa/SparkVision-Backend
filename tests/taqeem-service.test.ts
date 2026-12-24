@@ -307,11 +307,11 @@ test("adopting the assets total needs the total the user confirmed", async () =>
   assert.equal(stored.clientName, "شركة المثال");
 });
 
-test("report PDF: draft, fake, stale and undated files are refused; a replaced version is deleted", async () => {
+test("report PDF: a draft report can be approved; fake, stale and undated files are refused; a replaced version is deleted", async () => {
   const { id, projectId } = await seedProject();
+  // بلا قيمة محفوظة = وضع «المسودة». الفحوص كلها تجري فيه: المسودة لا تمنع الاعتماد، والملفات السيئة تبقى مرفوضة.
   await db.collection("mv_projects").updateOne({ _id: projectId }, { $unset: { "reportData.reportPresentationDraft": "" } });
-  await rejects(taqeem.approveReportPdf(id, ctx, await pdfFile(), {}), 409, "report_is_draft");
-  await taqeem.patchSettings(id, ctx, { reportDraft: false });
+  assert.equal((await taqeem.getScreen(id, ctx)).screen.reportDraft, true);
   await rejects(taqeem.approveReportPdf(id, ctx, undefined, {}), 400);
   await rejects(taqeem.approveReportPdf(id, ctx, await pdfFile("a.pdf", Buffer.from("not a pdf")), {}), 400);
   await rejects(taqeem.approveReportPdf(id, ctx, await pdfFile("a.pdf", Buffer.from("%PDF-1.7 broken")), {}), 400);
@@ -331,6 +331,9 @@ test("report PDF: draft, fake, stale and undated files are refused; a replaced v
   for await (const chunk of download.stream as AsyncIterable<Buffer>) chunks.push(chunk);
   assert.ok(Buffer.concat(chunks).equals(file.buffer));
 
+  // المسودة المفعّلة صراحة من الشاشة لا تمنع الاعتماد أيضًا
+  await taqeem.patchSettings(id, ctx, { reportDraft: true });
+  assert.equal((await project(projectId))!.reportData.reportPresentationDraft, true);
   await taqeem.approveReportPdf(id, ctx, await pdfFile("v2.pdf"), { capturedAt: String(Date.now()) });
   const files = await db.collection("mv_files.files").find({ "metadata.projectId": projectId }).toArray();
   // الجديدة محفوظة ومعتمدة، والسابقة حُذفت من التخزين (وثيقتها وأجزاؤها)

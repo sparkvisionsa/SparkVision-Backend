@@ -279,7 +279,7 @@ x-csrf-token: <قيمة sv_csrf>
 | `submission_changed` | غيّر جهاز آخر الحالة. اقرأ الحزمة من جديد |
 | `assets_incomplete` | أكمل بيانات الأصول في سبارك فيجن |
 
-رموز 409 التالية تخص شاشة سبارك فيجن: `not_eligible` و`total_changed` و`report_is_draft` و`report_outdated`.
+رموز 409 التالية تخص شاشة سبارك فيجن: `not_eligible` و`total_changed` و`report_outdated`.
 
 ## 9. مسارات شاشة «جاهزية قيمة»
 

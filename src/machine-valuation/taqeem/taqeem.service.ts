@@ -746,9 +746,7 @@ export class TaqeemService {
   ) {
     const body = (raw && typeof raw === "object" ? raw : {}) as Body;
     const { project, result } = await this.evaluate(projectId, ctx);
-    if (project.reportData?.reportPresentationDraft !== false) {
-      throw conflict("report_is_draft", "التقرير في وضع المسودة. ألغِ وضع المسودة وأنشئ ملف PDF من جديد قبل اعتماده.");
-    }
+    // وضع «المسودة» لا يمنع الاعتماد: الملف يحمل علامة «مسودة» المائية بنفسه.
     if (!file?.buffer?.length) throw new BadRequestException("اختر ملف PDF للتقرير.");
     await this.assertPdf(file.buffer);
     await this.assertGeneratedFromCurrentData(project, reportPdfAgeMs(body));
