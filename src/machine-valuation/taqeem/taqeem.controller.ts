@@ -25,6 +25,7 @@ import { getMongoDb } from "@/server/mongodb";
 import { MvRealtimeService } from "../mv-realtime.service";
 import { mvUserRole } from "../mv-trash";
 import type { MvAccessContext } from "../types";
+import { TaqeemReportPdfUploadsService } from "./taqeem-report-pdf-uploads.service";
 import { TAQEEM_REPORT_PDF_MAX_BYTES, TaqeemService } from "./taqeem.service";
 
 const attachment = (name: string, fallback: string): string =>
@@ -39,6 +40,7 @@ export class TaqeemController {
   constructor(
     private readonly taqeem: TaqeemService,
     private readonly realtime: MvRealtimeService,
+    private readonly reportPdfUploads: TaqeemReportPdfUploadsService,
   ) {}
 
   private async session(req: Request, res: Response): Promise<{ context: RequestContext; access: MvAccessContext }> {
@@ -181,6 +183,52 @@ export class TaqeemController {
   ) {
     const { access } = await this.session(req, res);
     return this.taqeem.approveReportPdf(id, access, file, body);
+  }
+
+  /** نفس الاعتماد على أجزاء (‎taqeem-report-pdf-uploads.service.ts‎): الواجهة تستخدمه دائمًا، وصلاحيته صلاحية المسار أعلاه. */
+  @Post("projects/:id/taqeem/report-pdf/uploads")
+  async beginReportPdfUpload(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("id") id: string,
+    @Body() body: unknown,
+  ) {
+    const { access } = await this.session(req, res);
+    return this.reportPdfUploads.begin(id, access, body);
+  }
+
+  @Patch("projects/:id/taqeem/report-pdf/uploads/:uploadId")
+  async appendReportPdfUpload(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("id") id: string,
+    @Param("uploadId") uploadId: string,
+  ) {
+    const { access } = await this.session(req, res);
+    return this.reportPdfUploads.append(id, access, uploadId, req);
+  }
+
+  @Post("projects/:id/taqeem/report-pdf/uploads/:uploadId/complete")
+  async completeReportPdfUpload(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("id") id: string,
+    @Param("uploadId") uploadId: string,
+    @Body() body: unknown,
+  ) {
+    const { access } = await this.session(req, res);
+    return this.reportPdfUploads.complete(id, access, uploadId, body);
+  }
+
+  @Delete("projects/:id/taqeem/report-pdf/uploads/:uploadId")
+  async cancelReportPdfUpload(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param("id") id: string,
+    @Param("uploadId") uploadId: string,
+  ) {
+    const { access } = await this.session(req, res);
+    return this.reportPdfUploads.cancel(id, access, uploadId);
   }
 
   @Get("projects/:id/taqeem/report-pdf")

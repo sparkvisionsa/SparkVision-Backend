@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { Readable } from "node:stream";
 import { after, before, test } from "node:test";
 import ExcelJS from "exceljs";
 import { MongoMemoryServer } from "mongodb-memory-server";
@@ -7,7 +10,8 @@ import { ObjectId, type Db } from "mongodb";
 import { PDFDocument } from "pdf-lib";
 import { MachineValuationService } from "../src/machine-valuation/machine-valuation.service";
 import { loadTaqeemTeam } from "../src/machine-valuation/taqeem/taqeem-team";
-import { TaqeemService } from "../src/machine-valuation/taqeem/taqeem.service";
+import { TAQEEM_REPORT_PDF_MAX_BYTES, TaqeemService } from "../src/machine-valuation/taqeem/taqeem.service";
+import { TAQEEM_REPORT_PDF_CHUNK_BYTES, TaqeemReportPdfUploadsService } from "../src/machine-valuation/taqeem/taqeem-report-pdf-uploads.service";
 import type { MvAccessContext } from "../src/machine-valuation/types";
 import { permissionRequirementForRequest } from "../src/permissions/permissions.guard";
 import { getMongoDb } from "../src/server/mongodb";
@@ -194,6 +198,10 @@ test("every Taqeem route has an explicit permission", () => {
     ["GET", `${base}/excel`, "reports.download"],
     ["POST", `${base}/report-pdf`, "reports.generate"],
     ["GET", `${base}/report-pdf`, "reports.download"],
+    ["POST", `${base}/report-pdf/uploads`, "reports.generate"],
+    ["PATCH", `${base}/report-pdf/uploads/0b8f4a2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b`, "reports.generate"],
+    ["POST", `${base}/report-pdf/uploads/0b8f4a2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b/complete`, "reports.generate"],
+    ["DELETE", `${base}/report-pdf/uploads/0b8f4a2e-1c3d-4e5f-8a9b-0c1d2e3f4a5b`, "reports.generate"],
     ["PATCH", `${base}/submission`, "reports.edit"],
     ["PATCH", `${base}/`, "project_workflow.edit"],
     ["GET", "/api/mv/projects/665f00000000000000000001/final-value", "projects.access"],
@@ -360,6 +368,177 @@ test("report PDF: company report settings or signatories changed after the file 
   } finally {
     await companies.updateOne({ _id: companyId }, { $unset: { reportSettingsUpdatedAt: "" } });
   }
+});
+
+/** جزء رفع كما يصل من المتصفح: جسم خام ورأسا الموضع والطول. */
+const uploadPart = (bytes: Buffer, offset: number, length = bytes.length) =>
+  Object.assign(Readable.from([bytes]), {
+    headers: { "x-upload-offset": String(offset), "x-upload-length": String(length) },
+  }) as unknown as import("express").Request;
+
+/** PDF صالح أكبر من جزأين (ملف مرفق عشوائي لا يُضغط). */
+async function bigPdf(extraBytes = TAQEEM_REPORT_PDF_CHUNK_BYTES + 512 * 1024) {
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  await pdf.attach(randomBytes(extraBytes), "pad.bin", { mimeType: "application/octet-stream" });
+  return Buffer.from(await pdf.save());
+}
+
+async function uploadAll(uploads: TaqeemReportPdfUploadsService, id: string, bytes: Buffer, who = ctx) {
+  const { uploadId, chunkSize } = await uploads.begin(id, who, { name: "تقرير كبير.pdf", size: bytes.length });
+  assert.equal(chunkSize, TAQEEM_REPORT_PDF_CHUNK_BYTES);
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const part = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
+    assert.deepEqual(await uploads.append(id, who, uploadId, uploadPart(part, offset)), { offset: offset + part.length });
+  }
+  return uploadId;
+}
+
+const uploadPath = (uploads: TaqeemReportPdfUploadsService, uploadId: string) =>
+  (uploads as unknown as { uploads: Map<string, { path: string }> }).uploads.get(uploadId)?.path;
+
+/** كل خدمة رفع في الاختبارات تُغلق في النهاية (كإيقاف الخادم) فلا تبقى ملفات مؤقتة. */
+const openedUploads: TaqeemReportPdfUploadsService[] = [];
+const newUploads = () => {
+  const uploads = new TaqeemReportPdfUploadsService(taqeem);
+  openedUploads.push(uploads);
+  return uploads;
+};
+after(async () => {
+  for (const uploads of openedUploads) await uploads.onModuleDestroy();
+});
+
+test("report PDF in parts: begin, parts in order, complete approves the same file as the single-file route", async () => {
+  const { id, projectId } = await seedProject();
+  const uploads = newUploads();
+  const bytes = await bigPdf();
+  assert.ok(bytes.length > TAQEEM_REPORT_PDF_CHUNK_BYTES, "needs more than one part");
+  const uploadId = await uploadAll(uploads, id, bytes);
+  const path = uploadPath(uploads, uploadId)!;
+  assert.ok(existsSync(path));
+  const screen = await uploads.complete(id, ctx, uploadId, { ageMs: "0" });
+  assert.equal(screen.screen.reportPdf?.size, bytes.length);
+  assert.equal(existsSync(path), false, "temporary file removed");
+  const saved = (await project(projectId))!.taqeem.reportPdf;
+  assert.equal(saved.size, bytes.length);
+  assert.equal(saved.sha256, createHash("sha256").update(bytes).digest("hex"));
+  assert.equal(saved.name, "تقرير كبير.pdf");
+  const download = await taqeem.downloadReportPdf(id, ctx);
+  const chunks: Buffer[] = [];
+  for await (const chunk of download.stream as AsyncIterable<Buffer>) chunks.push(chunk);
+  assert.ok(Buffer.concat(chunks).equals(bytes));
+  // الجلسة انتهت بالإكمال
+  await rejects(uploads.complete(id, ctx, uploadId, { ageMs: "0" }), 400);
+});
+
+test("report PDF in parts: wrong order, sizes over the limit and broken parts are refused", async () => {
+  const { id } = await seedProject();
+  const uploads = newUploads();
+  const bytes = await bigPdf();
+  const { uploadId } = await uploads.begin(id, ctx, { name: "a.pdf", size: bytes.length });
+  // جزء بترتيب غلط: مرفوض والجلسة باقية من حيث توقفت
+  const second = bytes.subarray(TAQEEM_REPORT_PDF_CHUNK_BYTES, TAQEEM_REPORT_PDF_CHUNK_BYTES * 2);
+  await rejects(uploads.append(id, ctx, uploadId, uploadPart(second, TAQEEM_REPORT_PDF_CHUNK_BYTES)), 400);
+  const first = bytes.subarray(0, TAQEEM_REPORT_PDF_CHUNK_BYTES);
+  assert.deepEqual(await uploads.append(id, ctx, uploadId, uploadPart(first, 0)), { offset: first.length });
+  // إكمال قبل وصول كل الأجزاء
+  await rejects(uploads.complete(id, ctx, uploadId, { ageMs: "0" }), 400);
+  // جزء أكبر من 3 ميجا، أو رؤوس غير صالحة
+  await rejects(uploads.append(id, ctx, uploadId, uploadPart(Buffer.alloc(1), first.length, TAQEEM_REPORT_PDF_CHUNK_BYTES + 1)), 400);
+  await rejects(uploads.append(id, ctx, uploadId, uploadPart(Buffer.alloc(1), -1)), 400);
+  await rejects(uploads.append(id, ctx, "not-an-id", uploadPart(Buffer.alloc(1), 0)), 404);
+  // جسم أطول من الطول المعلن: الجلسة تُلغى ويُحذف ملفها
+  const path = uploadPath(uploads, uploadId)!;
+  await rejects(uploads.append(id, ctx, uploadId, uploadPart(Buffer.alloc(10), first.length, 5)), 400);
+  assert.equal(uploadPath(uploads, uploadId), undefined);
+  assert.equal(existsSync(path), false);
+
+  // حجم معلن أكبر من المسموح، أو غير صالح
+  await rejects(uploads.begin(id, ctx, { name: "a.pdf", size: TAQEEM_REPORT_PDF_MAX_BYTES + 1 }), 400);
+  await rejects(uploads.begin(id, ctx, { name: "a.pdf", size: 0 }), 400);
+  await rejects(uploads.begin(id, ctx, { name: "a.pdf" }), 400);
+  // أجزاء تتجاوز الحجم المعلن
+  const small = await uploads.begin(id, ctx, { name: "a.pdf", size: 10 });
+  await rejects(uploads.append(id, ctx, small.uploadId, uploadPart(Buffer.alloc(11), 0)), 400);
+});
+
+test("report PDF in parts: tied to the user and the project; another company cannot start one", async () => {
+  const { id } = await seedProject();
+  const other = await seedProject();
+  const uploads = newUploads();
+  await rejects(uploads.begin(id, stranger, { name: "a.pdf", size: 10 }), 404);
+  const { uploadId } = await uploads.begin(id, ctx, { name: "a.pdf", size: 10 });
+  const colleague: MvAccessContext = { ...ctx, userId: preparerId.toString() };
+  // زميل في نفس الشركة، أو نفس المستخدم على مشروع آخر، أو شركة أخرى: لا يرى الجلسة
+  await rejects(uploads.append(id, colleague, uploadId, uploadPart(Buffer.alloc(10), 0)), 400);
+  await rejects(uploads.append(other.id, ctx, uploadId, uploadPart(Buffer.alloc(10), 0)), 400);
+  await rejects(uploads.append(id, stranger, uploadId, uploadPart(Buffer.alloc(10), 0)), 400);
+  await uploads.cancel(id, colleague, uploadId);
+  await uploads.cancel(other.id, ctx, uploadId);
+  assert.ok(uploadPath(uploads, uploadId), "others cannot cancel it");
+  assert.deepEqual(await uploads.append(id, ctx, uploadId, uploadPart(Buffer.alloc(10), 0)), { offset: 10 });
+  await rejects(uploads.complete(id, colleague, uploadId, { ageMs: "0" }), 400);
+  // إيقاف الخادم يحذف ملفات الجلسات المفتوحة
+  const path = uploadPath(uploads, uploadId)!;
+  await uploads.onModuleDestroy();
+  assert.equal(existsSync(path), false);
+});
+
+test("report PDF in parts: cancel removes the upload and its temporary file", async () => {
+  const { id, projectId } = await seedProject();
+  const uploads = newUploads();
+  const bytes = await bigPdf();
+  const { uploadId } = await uploads.begin(id, ctx, { name: "a.pdf", size: bytes.length });
+  await uploads.append(id, ctx, uploadId, uploadPart(bytes.subarray(0, TAQEEM_REPORT_PDF_CHUNK_BYTES), 0));
+  const path = uploadPath(uploads, uploadId)!;
+  assert.deepEqual(await uploads.cancel(id, ctx, uploadId), { ok: true });
+  assert.equal(existsSync(path), false);
+  await rejects(uploads.append(id, ctx, uploadId, uploadPart(bytes.subarray(TAQEEM_REPORT_PDF_CHUNK_BYTES), TAQEEM_REPORT_PDF_CHUNK_BYTES)), 400);
+  await rejects(uploads.complete(id, ctx, uploadId, { ageMs: "0" }), 400);
+  assert.deepEqual(await uploads.cancel(id, ctx, uploadId), { ok: true });
+  assert.equal((await project(projectId))!.taqeem?.reportPdf, undefined);
+});
+
+test("report PDF in parts: complete runs the same checks as approving one file", async () => {
+  const { id, projectId } = await seedProject();
+  const uploads = newUploads();
+  // ليس PDF بعد التجميع
+  const fake = Buffer.concat([Buffer.from("not a pdf "), randomBytes(TAQEEM_REPORT_PDF_CHUNK_BYTES)]);
+  let uploadId = await uploadAll(uploads, id, fake);
+  let path = uploadPath(uploads, uploadId)!;
+  await rejects(uploads.complete(id, ctx, uploadId, { ageMs: "0" }), 400);
+  assert.equal(existsSync(path), false);
+  const broken = Buffer.concat([Buffer.from("%PDF-1.7 broken "), randomBytes(1024)]);
+  await rejects(uploads.complete(id, ctx, await uploadAll(uploads, id, broken), { ageMs: "0" }), 400);
+  // ملف أقدم من آخر تعديل، أو بلا عمر
+  const bytes = await bigPdf(1024);
+  await rejects(uploads.complete(id, ctx, await uploadAll(uploads, id, bytes), { ageMs: "600000" }), 409, "report_outdated");
+  await rejects(uploads.complete(id, ctx, await uploadAll(uploads, id, bytes), { capturedAt: String(Date.now() - 600_000) }), 409, "report_outdated");
+  uploadId = await uploadAll(uploads, id, bytes);
+  path = uploadPath(uploads, uploadId)!;
+  await rejects(uploads.complete(id, ctx, uploadId, {}), 400);
+  assert.equal(existsSync(path), false);
+  assert.equal((await project(projectId))!.taqeem?.reportPdf, undefined, "nothing approved by a refused file");
+  // المسودة لا تمنع الاعتماد، والنسخة السابقة تُستبدل وتُحذف كما في المسار القديم
+  await taqeem.patchSettings(id, ctx, { reportDraft: true });
+  await uploads.complete(id, ctx, await uploadAll(uploads, id, bytes), { ageMs: "0" });
+  const firstId = (await project(projectId))!.taqeem.reportPdf.fileId;
+  const second = await bigPdf(2048);
+  await uploads.complete(id, ctx, await uploadAll(uploads, id, second), { capturedAt: String(Date.now()) });
+  const files = await db.collection("mv_files.files").find({ "metadata.projectId": projectId }).toArray();
+  assert.equal(files.length, 1);
+  assert.notEqual(String(files[0]!._id), firstId);
+  assert.equal((await project(projectId))!.taqeem.reportPdf.size, second.length);
+});
+
+test("report PDF in parts: a fourth open upload of the same user drops the oldest", async () => {
+  const { id } = await seedProject();
+  const uploads = newUploads();
+  const ids: string[] = [];
+  for (let i = 0; i < 4; i += 1) ids.push((await uploads.begin(id, ctx, { name: "a.pdf", size: 10 })).uploadId);
+  assert.equal(uploadPath(uploads, ids[0]!), undefined);
+  for (const uploadId of ids.slice(1)) assert.ok(uploadPath(uploads, uploadId));
+  for (const uploadId of ids.slice(1)) await uploads.cancel(id, ctx, uploadId);
 });
 
 test("Excel: assets file needs complete assets, full file is always available", async () => {

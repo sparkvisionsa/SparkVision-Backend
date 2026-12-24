@@ -37,7 +37,10 @@ function taqeemGrantFor(path: string, method: string): string | null {
   if (/\/mv\/taqeem(\/|$)/.test(path)) return read ? "reports.access" : "reports.edit";
   const rest = /\/mv\/projects\/[^/]+\/taqeem(\/.*)?$/.exec(path);
   if (!rest) return null;
-  switch ((rest[1] ?? "").replace(/\/+$/, "")) {
+  const sub = (rest[1] ?? "").replace(/\/+$/, "");
+  // اعتماد ملف التقرير على أجزاء: كل خطواته بصلاحية ‎POST /report-pdf‎ نفسها.
+  if (/^\/report-pdf\/uploads(\/|$)/.test(sub)) return "reports.generate";
+  switch (sub) {
     case "":
     case "/assets":
       return read ? "reports.access" : "project_workflow.edit";

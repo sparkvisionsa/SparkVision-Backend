@@ -738,6 +738,11 @@ export class TaqeemService {
 
   /* ───────── ملف التقرير ───────── */
 
+  /** الرفع على أجزاء (‎taqeem-report-pdf-uploads.service.ts‎): نفس فحص الوصول للمشروع قبل قبول أي جزء. */
+  async assertReportPdfAccess(projectId: string, ctx: MvAccessContext): Promise<void> {
+    await this.mv.loadTaqeemProject(projectId, ctx);
+  }
+
   async approveReportPdf(
     projectId: string,
     ctx: MvAccessContext,

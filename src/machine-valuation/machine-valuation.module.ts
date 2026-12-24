@@ -16,6 +16,7 @@ import { ValuationSettingsService } from "./valuation-settings.service";
 import { ValuationTypeSuggestService } from "./valuation-type-suggest.service";
 import { TaqeemController } from "./taqeem/taqeem.controller";
 import { TaqeemService } from "./taqeem/taqeem.service";
+import { TaqeemReportPdfUploadsService } from "./taqeem/taqeem-report-pdf-uploads.service";
 
 @Module({
   controllers: [MachineValuationController, TaqeemController],
@@ -35,6 +36,7 @@ import { TaqeemService } from "./taqeem/taqeem.service";
     ValuationSettingsService,
     ValuationTypeSuggestService,
     TaqeemService,
+    TaqeemReportPdfUploadsService,
   ],
 })
 export class MachineValuationModule {}
