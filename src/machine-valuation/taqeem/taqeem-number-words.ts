@@ -74,7 +74,7 @@ type Scale = {
   dualBeforeNoun: string;
   /** 3–10: آلاف / ملايين / مليارات */
   plural: string;
-  /** 11–99: ألفًا / مليونًا / مليارًا */
+  /** 11–99 يتبعها عدد آخر: ألفًا / مليونًا / مليارًا (وقبل «ريال» مباشرة: ‎singular‎) */
   accusative: string;
 };
 
@@ -166,7 +166,7 @@ function hundredsBeforeScale(hundreds: number): string {
   return hundreds === 2 ? "مائتا" : HUNDREDS[hundreds] ?? "";
 }
 
-/** ‎beforeNoun‎: المجموعة آخر ما يُكتب قبل «ريال»، فالمثنى مضاف: «ألفا ريال»، «مليونا ريال». */
+/** ‎beforeNoun‎: المجموعة آخر ما يُكتب قبل «ريال»، فتُضاف إليه: «ألفا ريال»، «مليونا ريال»، «ثمانية وتسعون ألف ريال». */
 function scaleGroupToWords(groupValue: number, scaleIndex: number, beforeNoun: boolean): string {
   if (scaleIndex === 0) return belowThousandToWords(groupValue);
   const scale = SCALES[scaleIndex];
@@ -184,7 +184,9 @@ function scaleGroupToWords(groupValue: number, scaleIndex: number, beforeNoun: b
   }
   // 3–10 (ومعها المئات): «ثلاثة آلاف»، «مائة وثلاثة آلاف»
   if (rest <= 10) return `${belowThousandToWords(groupValue)} ${scale.plural}`;
-  // 11–99 (ومعها المئات): «أحد عشر ألفًا»، «مائتان وخمسة وثمانون ألفًا»
+  // 11–99 (ومعها المئات) آخر ما قبل «ريال»: مفرد مضاف «ثمانية وتسعون ألف ريال»، «أحد عشر مليون ريال»
+  if (beforeNoun) return `${belowThousandToWords(groupValue)} ${scale.singular}`;
+  // 11–99 (ومعها المئات) يتبعها عدد آخر: «أحد عشر ألفًا»، «مائتان وخمسة وثمانون ألفًا وخمسمائة»
   return `${belowThousandToWords(groupValue)} ${scale.accusative}`;
 }
 

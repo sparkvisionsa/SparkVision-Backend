@@ -142,17 +142,35 @@ function prefixGlue(pattern: ReferenceNumberPattern) {
   return pattern.separatePrefix ? "-" : "";
 }
 
+const RIYADH_DATE_FORMAT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Riyadh",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+/** تاريخ بادئة الرقم بتوقيت الرياض دائمًا، أيًّا كانت منطقة الخادم (نفسه في معاينة الإعدادات). */
+function riyadhDateParts(at: Date): { year: string; month: string; day: string } {
+  if (Number.isNaN(at.getTime())) {
+    return { year: String(at.getFullYear()), month: twoDigit(at.getMonth() + 1), day: twoDigit(at.getDate()) };
+  }
+  const parts = RIYADH_DATE_FORMAT.formatToParts(at);
+  const pick = (type: "year" | "month" | "day") => parts.find((part) => part.type === type)?.value ?? "";
+  return { year: pick("year"), month: pick("month"), day: pick("day") };
+}
+
 export function resolveReferencePrefix(pattern: ReferenceNumberPattern, at: Date = new Date()): string {
   if (!pattern.hasPrefix) return "";
   const kinds =
     Array.isArray(pattern.prefixKinds) && pattern.prefixKinds.length > 0
       ? uniquePrefixKinds(pattern.prefixKinds)
       : [];
+  const date = riyadhDateParts(at);
   const parts: string[] = [];
   for (const kind of kinds) {
-    if (kind === "year") parts.push(String(at.getFullYear()).slice(-2));
-    else if (kind === "month") parts.push(twoDigit(at.getMonth() + 1));
-    else if (kind === "day") parts.push(twoDigit(at.getDate()));
+    if (kind === "year") parts.push(date.year.slice(-2));
+    else if (kind === "month") parts.push(date.month);
+    else if (kind === "day") parts.push(date.day);
     else {
       const letters = sanitizePrefixLetters(pattern.prefixLetters);
       if (letters) parts.push(letters);

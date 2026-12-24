@@ -408,9 +408,24 @@ export async function updateUserPermissionAssignment(request: Request, userId: s
     ? validRows
     : [await ensureDefaultProfile(db, context.company!._id, productId, context.user!._id)];
   const base = new Set(baseRows.flatMap((row) => row.grants));
-  const desired = new Set(normalizeGrants(productId, parsed.data.effectiveGrants ?? [...base]));
-  const allow = [...desired].filter((grant) => !base.has(grant));
-  const deny = [...base].filter((grant) => !desired.has(grant));
+  let allow: string[];
+  let deny: string[];
+  let desired: Set<string>;
+  if (parsed.data.effectiveGrants !== undefined) {
+    desired = new Set(normalizeGrants(productId, parsed.data.effectiveGrants));
+    allow = [...desired].filter((grant) => !base.has(grant));
+    deny = [...base].filter((grant) => !desired.has(grant));
+  } else {
+    // تغيير ملفات الصلاحية فقط (‎profileIds‎ بلا ‎effectiveGrants‎ من تبويب المستخدمين):
+    // تبقى استثناءات المستخدم السابقة (allow/deny) كما هي بدل أن تُمسح.
+    const previous = membership.permissionOverrides?.[productId];
+    allow = [...(previous?.allow ?? [])];
+    deny = [...(previous?.deny ?? [])];
+    const combined = new Set(base);
+    for (const grant of allow) combined.add(grant);
+    for (const grant of deny) combined.delete(grant);
+    desired = new Set(normalizeGrants(productId, [...combined]));
+  }
   await memberships.updateOne(
     { _id: membership._id },
     {

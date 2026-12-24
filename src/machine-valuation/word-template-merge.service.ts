@@ -679,7 +679,7 @@ function formatFinalValueOpinion(reportData: Record<string, unknown>): string {
   const words = String(reportData.finalValueWords || "").trim();
   if (!amount) return words;
   const numeric = `(${amount} ر.س)`;
-  return words ? `${numeric}${words}` : numeric;
+  return words ? `${numeric} ${words}` : numeric;
 }
 
 function sanitizeForXml(text: string): string {

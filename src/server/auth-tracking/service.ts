@@ -35,9 +35,12 @@ import {
   diffRemovedEmbeddedItems,
   isMvProductRequest,
   mvTrashActorFromContext,
+  mvTrashObjectId,
+  onMvTrashRestored,
   registerMvTrashKind,
   trashEmbeddedRemovals,
   type MvEmbeddedSpec,
+  type MvTrashEntry,
 } from "@/machine-valuation/mv-trash";
 import { hashPassword, randomId, verifyPassword } from "./crypto";
 import { consumeRateLimit } from "./rate-limit";
@@ -1634,6 +1637,71 @@ export async function getUserProfile(request: Request) {
   };
 }
 
+/** حقول العضو التي تظهر في ملف التقرير (المفوّض بالتوقيع). */
+const MEMBER_REPORT_IDENTITY_KEYS = [
+  "valuationReportDisplayName",
+  "valuationReportJobTitle",
+  "valuationReportMembershipNo",
+  "valuationReportSignatureDataUrl",
+] as const;
+type MemberReportIdentity = Partial<Pick<UserDoc, (typeof MEMBER_REPORT_IDENTITY_KEYS)[number] | "username">>;
+
+/** هل يغيّر ‎next‎ قيمة فعلية من حقول العضو في التقرير؟ حقل غير مُرسل لا يُعد تغييرًا. */
+function changesMemberReportIdentity(current: MemberReportIdentity | null | undefined, next: MemberReportIdentity): boolean {
+  const changed = MEMBER_REPORT_IDENTITY_KEYS.some(
+    (key) => Object.prototype.hasOwnProperty.call(next, key) && (next[key] ?? null) !== (current?.[key] ?? null),
+  );
+  if (changed || !Object.prototype.hasOwnProperty.call(next, "username")) return changed;
+  // اسم الدخول القديم يُطبع بدل الاسم إن لم يُحدَّد اسم للتقرير وكان اسمًا لا رقم هاتف
+  const displayName = Object.prototype.hasOwnProperty.call(next, "valuationReportDisplayName")
+    ? next.valuationReportDisplayName
+    : current?.valuationReportDisplayName;
+  const printedBefore = resolveValuationReportDisplayName({
+    username: current?.username ?? "",
+    valuationReportDisplayName: current?.valuationReportDisplayName,
+  });
+  const printedAfter = resolveValuationReportDisplayName({ username: next.username ?? "", valuationReportDisplayName: displayName });
+  return printedBefore !== printedAfter;
+}
+
+/**
+ * بيانات تُطبع في تقارير الشركة تغيّرت خارج حفظ إعدادات التقرير (الشعار، السجل التجاري، اسم الشركة،
+ * من يظهر في جدول معدّي التقرير…): ملف ‎PDF‎ أُنشئ قبل ذلك لا يُعتمد في «قيمة».
+ */
+async function markCompanyReportSettingsChanged(db: Db, companyIds: ObjectId[], at: Date = new Date()) {
+  if (companyIds.length === 0) return;
+  await getAuthCollections(db).companies.updateMany(
+    { _id: { $in: companyIds } },
+    { $set: { reportSettingsUpdatedAt: at } },
+  );
+}
+
+/**
+ * هل يظهر العضو في جدول معدّي التقرير لنظام الآلات والمعدات؟ نفس شرط ‎resolveReportPreparers‎
+ * (word-template-merge.service.ts): المدير، أو عضوية بلا أنظمة محددة، أو تشمل هذا النظام.
+ */
+function membershipShownInMvReports(role: string | null | undefined, productIds: unknown): boolean {
+  return (
+    role === "company_admin" ||
+    !Array.isArray(productIds) ||
+    productIds.length === 0 ||
+    productIds.includes("machine-valuation")
+  );
+}
+
+/**
+ * العضو يظهر في تقارير كل شركاته: تغيّر اسمه أو مسماه أو عضويته أو توقيعه يُسجَّل في
+ * ‎reportSettingsUpdatedAt‎ لكل شركة هو عضو فيها، فلا يُعتمد في «قيمة» ملف ‎PDF‎ أُنشئ قبله.
+ */
+async function markMemberReportIdentityChanged(db: Db, userId: ObjectId, at: Date) {
+  const { userCompanyMemberships } = getAuthCollections(db);
+  const links = await userCompanyMemberships
+    .find({ userId }, { projection: { companyId: 1 } })
+    .toArray();
+  const companyIds = links.map((link) => link.companyId).filter((id): id is ObjectId => id instanceof ObjectId);
+  await markCompanyReportSettingsChanged(db, companyIds, at);
+}
+
 export async function updateUserProfile(request: Request, body: unknown) {
   const context = await resolveRequestContext(request);
   if (!context.user) {
@@ -1701,6 +1769,9 @@ export async function updateUserProfile(request: Request, body: unknown) {
       );
     }
     throw updateError;
+  }
+  if (changesMemberReportIdentity(context.user, userSet)) {
+    await markMemberReportIdentityChanged(db, context.user._id, now);
   }
 
   await userProfiles.updateOne(
@@ -2006,6 +2077,11 @@ type CompanyReportTemplateStorageContext = {
   }>;
   /** Non-authoritative local mirrors are written after MongoDB commits. */
   pendingLocalWrites: PendingCompanyReportTemplateLocalWrite[];
+  /**
+   * القوالب المحفوظة قبل هذا الحفظ (‎`${kind}:${id}`‎). قالب منها لم يُستبدل ملفه الآن لا يوقف الحفظ إن نقص
+   * ملفه من التخزين: يبقى كما هو مع ‎fileMissing‎.
+   */
+  storedTemplates?: Map<string, Record<string, unknown>>;
 };
 
 function safeCompanyReportTemplateCompanyId(companyId: unknown): string {
@@ -2369,6 +2445,24 @@ async function persistCompanyReportDocumentTemplate(
     gridFsFileId,
   });
 
+  const formatName = kind === "word" ? "Word" : "PowerPoint";
+  const missingFileError = () =>
+    new HttpError(
+      409,
+      "template_storage_unavailable",
+      `ملف القالب «${name}» غير موجود في التخزين أو لا يخص هذه الشركة. ارفع الملف من جديد.`,
+    );
+  const storageError = (error: unknown) => {
+    console.warn(
+      `Could not durably store the ${formatName} template "${name}": ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return new HttpError(
+      503,
+      "template_storage_unavailable",
+      `تعذّر حفظ ملف القالب «${name}» في التخزين. حاول مرة أخرى.`,
+    );
+  };
+
   if (!fileDataUrl) {
     if (requestedGridFsId) {
       const owned = await findOwnedCompanyReportTemplateBlob(kind, companyId, requestedGridFsId);
@@ -2384,28 +2478,41 @@ async function persistCompanyReportDocumentTemplate(
       }
     }
 
+    // قالب محفوظ من قبل ولم يُستبدل ملفه في هذا الحفظ: إن نقص ملفه يبقى كما هو بعلامة ‎fileMissing‎
+    // بدل أن يوقف حفظ كل إعدادات التقرير. الجديد أو المستبدل فقط يُرفض.
+    const stored = storageContext.storedTemplates?.get(`${kind}:${id}`);
+    const storedGridFsId = typeof stored?.gridFsFileId === "string" ? stored.gridFsFileId.trim() : "";
+    const keepsStoredFile = Boolean(stored) && storedGridFsId === requestedGridFsId;
+    const keepWithMissingFile = (): Record<string, unknown> => ({
+      ...buildStoredTemplate(
+        storedGridFsId,
+        typeof stored?.sizeBytes === "number" && Number.isFinite(stored.sizeBytes) ? stored.sizeBytes : undefined,
+        typeof stored?.fileUrl === "string" ? stored.fileUrl : null,
+      ),
+      fileMissing: true,
+    });
+
     // Existing local-only records are migrated on their next save. New
     // records cannot rely on a local file because it is not durable across
     // replicas or restarts.
     if (!localMirror) {
-      throw new HttpError(
-        409,
-        "template_storage_unavailable",
-        "The saved report template is missing, does not belong to this company, or must be uploaded again.",
-      );
+      if (keepsStoredFile) return keepWithMissingFile();
+      throw missingFileError();
     }
     let legacyBuffer: Buffer;
     try {
       legacyBuffer = await readFile(localMirror.filePath);
     } catch {
-      throw new HttpError(
-        409,
-        "template_storage_unavailable",
-        "The saved report template file is no longer available. Upload the template again.",
-      );
+      if (keepsStoredFile) return keepWithMissingFile();
+      throw missingFileError();
     }
     if (!isValidCompanyReportTemplateBuffer(legacyBuffer, maxBytes)) {
-      throw new HttpError(400, "invalid_payload", "The stored report template is not a valid Office file.");
+      if (keepsStoredFile) return keepWithMissingFile();
+      throw new HttpError(
+        400,
+        "invalid_payload",
+        `ملف القالب «${name}» المحفوظ ليس ملف ${formatName} صالحًا. ارفع الملف من جديد.`,
+      );
     }
     let migratedGridFsId: string;
     try {
@@ -2416,13 +2523,11 @@ async function persistCompanyReportDocumentTemplate(
         legacyBuffer,
       );
     } catch (error) {
-      throw new HttpError(
-        503,
-        "template_storage_unavailable",
-        `Could not durably store the ${kind === "word" ? "Word" : "PowerPoint"} template: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+      // قالب قديم بملف محلي سليم: يبقى كما هو ويُنقل في حفظ لاحق
+      if (keepsStoredFile) {
+        return buildStoredTemplate(storedGridFsId, legacyBuffer.byteLength, localMirror.fileUrl);
+      }
+      throw storageError(error);
     }
     storageContext.uploadedBlobs.push({ kind, companyId, gridFsFileId: migratedGridFsId });
     return buildStoredTemplate(migratedGridFsId, legacyBuffer.byteLength, localMirror.fileUrl);
@@ -2432,7 +2537,7 @@ async function persistCompanyReportDocumentTemplate(
     throw new HttpError(
       400,
       "invalid_payload",
-      `${kind === "word" ? "Word" : "PowerPoint"} template is too large.`,
+      `ملف القالب «${name}» أكبر من الحد المسموح.`,
     );
   }
   const buffer =
@@ -2443,7 +2548,7 @@ async function persistCompanyReportDocumentTemplate(
     throw new HttpError(
       400,
       "invalid_payload",
-      `${kind === "word" ? "Word" : "PowerPoint"} template must be a valid ${config.extension} file.`,
+      `ملف القالب «${name}» يجب أن يكون ملف ${formatName} صالحًا (${config.extension}).`,
     );
   }
 
@@ -2453,13 +2558,7 @@ async function persistCompanyReportDocumentTemplate(
   } catch (error) {
     // Do not report a successful upload backed only by the ephemeral local
     // directory. GridFS is the source used by all application instances.
-    throw new HttpError(
-      503,
-      "template_storage_unavailable",
-      `Could not durably store the ${kind === "word" ? "Word" : "PowerPoint"} template: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
+    throw storageError(error);
   }
 
   const safeCompanyId = safeCompanyReportTemplateCompanyId(companyId);
@@ -3047,6 +3146,7 @@ function sanitizeCompanyReportWordTemplate(value: unknown): CompanyReportWordTem
     variableMappings,
     excludedVariableNames,
     ...(gridFsFileId ? { gridFsFileId } : {}),
+    ...(data.fileMissing === true ? { fileMissing: true } : {}),
   };
 }
 
@@ -3083,6 +3183,7 @@ function sanitizeCompanyReportPptxTemplate(value: unknown): CompanyReportPptxTem
     ),
     excludedVariableNames: sanitizeReportTemplateVariableNames(data.excludedVariableNames),
     ...(gridFsFileId ? { gridFsFileId } : {}),
+    ...(data.fileMissing === true ? { fileMissing: true } : {}),
   };
 }
 
@@ -4890,9 +4991,28 @@ export async function updateCompanyReportDefaultsByCompanyAdmin(request: Request
       ? [incomingLegacy, ...existingList.slice(1)]
       : existingList.slice(1);
   }
+  // القوالب المحفوظة قبل هذا الحفظ: ملف ناقص لقالب لم يُستبدل لا يوقف الحفظ (‎fileMissing‎)
+  const storedTemplates = new Map<string, Record<string, unknown>>();
+  for (const [kind, listKey, legacyKey] of [
+    ["word", "wordTemplates", "wordTemplate"],
+    ["pptx", "pptxTemplates", "pptxTemplate"],
+  ] as const) {
+    const list = Array.isArray(existingDefaults?.[listKey])
+      ? (existingDefaults?.[listKey] as unknown[])
+      : existingDefaults?.[legacyKey]
+        ? [existingDefaults[legacyKey]]
+        : [];
+    list.forEach((item, index) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return;
+      const row = item as Record<string, unknown>;
+      const id = sanitizeReportDefaultsText(row.id, 120) || `${kind}-template-${index + 1}`;
+      if (!storedTemplates.has(`${kind}:${id}`)) storedTemplates.set(`${kind}:${id}`, row);
+    });
+  }
   const storageContext: CompanyReportTemplateStorageContext = {
     uploadedBlobs: [],
     pendingLocalWrites: [],
+    storedTemplates,
   };
   let sanitized: CompanyReportDefaults;
   try {
@@ -4902,9 +5022,10 @@ export async function updateCompanyReportDefaultsByCompanyAdmin(request: Request
       storageContext,
     );
     sanitized = sanitizeCompanyReportDefaults(defaultsWithStoredAssets);
+    const savedAt = new Date();
     const update = await companies.updateOne(
       { _id: companyId },
-      { $set: { reportDefaults: sanitized, updatedAt: new Date() } as Partial<CompanyDoc> },
+      { $set: { reportDefaults: sanitized, updatedAt: savedAt, reportSettingsUpdatedAt: savedAt } as Partial<CompanyDoc> },
     );
     if (update.matchedCount !== 1) {
       throw new HttpError(404, "not_found", "Company was not found while saving report templates.");
@@ -5003,6 +5124,19 @@ export async function updateCompanyBrandingByCompanyAdmin(request: Request, body
     $set.commercialRegistration = value || null;
   }
 
+  // الشعار والسجل التجاري يُطبعان في تقرير النظام: تغيّرهما فعلًا يُسجَّل في ‎reportSettingsUpdatedAt‎
+  const currentBranding = await companies.findOne(
+    { _id: companyId },
+    { projection: { logoDataUrl: 1, commercialRegistration: 1 } },
+  );
+  if (
+    ($set.logoDataUrl !== undefined && ($set.logoDataUrl ?? null) !== (currentBranding?.logoDataUrl ?? null)) ||
+    ($set.commercialRegistration !== undefined &&
+      ($set.commercialRegistration ?? null) !== (currentBranding?.commercialRegistration?.trim() || null))
+  ) {
+    $set.reportSettingsUpdatedAt = now;
+  }
+
   if ($set.logoDataUrl === null && isMvProductRequest(request)) {
     const previousLogo = (await companies.findOne({ _id: companyId }, { projection: { logoDataUrl: 1, name: 1 } }));
     if (previousLogo?.logoDataUrl) {
@@ -5059,12 +5193,12 @@ export async function updateCompanyMemberReportSignatureByCompanyAdmin(request: 
   const raw = parsed.data.valuationReportSignatureDataUrl;
   const url = raw === "" || raw === null ? null : raw;
   const now = new Date();
+  const target = await users.findOne(
+    { _id: targetOid },
+    { projection: { username: 1, valuationReportDisplayName: 1, valuationReportSignatureDataUrl: 1 } },
+  );
 
   if (url === null && isMvProductRequest(request)) {
-    const target = await users.findOne(
-      { _id: targetOid },
-      { projection: { username: 1, valuationReportDisplayName: 1, valuationReportSignatureDataUrl: 1 } },
-    );
     if (target?.valuationReportSignatureDataUrl) {
       await trashClearedValue(db, context, {
         kind: "userSignature",
@@ -5089,6 +5223,9 @@ export async function updateCompanyMemberReportSignatureByCompanyAdmin(request: 
 
   if (result.matchedCount === 0) {
     throw new HttpError(404, "not_found", "User not found.");
+  }
+  if (changesMemberReportIdentity(target, { valuationReportSignatureDataUrl: url })) {
+    await markMemberReportIdentityChanged(db, targetOid, now);
   }
 
   return {
@@ -5234,6 +5371,8 @@ export async function updateCompanyReportOnlySignatory(
       $set: {
         reportOnlySignatories: nextRows,
         updatedAt: new Date(),
+        // معدّ تقرير تغيّر: ملف «قيمة» أُنشئ قبل هذا لا يُعتمد
+        reportSettingsUpdatedAt: new Date(),
       } satisfies Partial<CompanyDoc>,
     },
   );
@@ -5316,6 +5455,8 @@ export async function updateCompanyReportOnlySignatorySignature(
       $set: {
         reportOnlySignatories: nextRows,
         updatedAt: new Date(),
+        // معدّ تقرير تغيّر: ملف «قيمة» أُنشئ قبل هذا لا يُعتمد
+        reportSettingsUpdatedAt: new Date(),
       } satisfies Partial<CompanyDoc>,
     },
   );
@@ -5367,6 +5508,8 @@ export async function deleteCompanyReportOnlySignatory(request: Request, signato
       $set: {
         reportOnlySignatories: nextRows,
         updatedAt: new Date(),
+        // معدّ تقرير تغيّر: ملف «قيمة» أُنشئ قبل هذا لا يُعتمد
+        reportSettingsUpdatedAt: new Date(),
       } satisfies Partial<CompanyDoc>,
     },
   );
@@ -5435,6 +5578,13 @@ export async function createCompanyUserByCompanyAdmin(request: Request, body: un
         $set: membershipSet,
       },
     );
+    // عاد العضو إلى جدول معدّي تقارير الآلات والمعدات في المشاريع التي اختارته
+    if (
+      !membershipShownInMvReports(existingLink.role, existingLink.productIds) &&
+      membershipShownInMvReports(existingLink.role, membershipSet.productIds ?? existingLink.productIds)
+    ) {
+      await markCompanyReportSettingsChanged(db, [companyId], now);
+    }
 
     const userSet: Partial<UserDoc> = { updatedAt: now };
     if (email) userSet.email = email;
@@ -5454,6 +5604,9 @@ export async function createCompanyUserByCompanyAdmin(request: Request, body: un
       }
     }
     await users.updateOne({ _id: existingUser._id }, { $set: userSet });
+    if (changesMemberReportIdentity(existingUser, userSet)) {
+      await markMemberReportIdentityChanged(db, existingUser._id, now);
+    }
     await userProfiles.updateOne(
       { userId: existingUser._id },
       {
@@ -5692,8 +5845,28 @@ export async function updateCompanyUserByCompanyAdmin(
       { _id: link._id },
       { $set: { productIds: nextProductIds, updatedAt: now } },
     );
+    // عاد العضو إلى جدول معدّي تقارير الآلات والمعدات في المشاريع التي اختارته
+    if (!membershipShownInMvReports(link.role, link.productIds) && membershipShownInMvReports(link.role, nextProductIds)) {
+      await markCompanyReportSettingsChanged(db, [companyId], now);
+    }
   }
 
+  // القيم الحالية لاسم/مسمى/عضوية المقيّم: لمعرفة إن تغيّرت فعلًا (يُسجَّل في إعدادات تقرير شركاته)
+  const identityBefore = [...MEMBER_REPORT_IDENTITY_KEYS, "username"].some((key) =>
+    Object.prototype.hasOwnProperty.call(userSet, key),
+  )
+    ? await users.findOne(
+        { _id: targetOid },
+        {
+          projection: {
+            username: 1,
+            valuationReportDisplayName: 1,
+            valuationReportJobTitle: 1,
+            valuationReportMembershipNo: 1,
+          },
+        },
+      )
+    : null;
   if (Object.keys(userSet).length > 1 || userSet.passwordHash) {
     try {
       const res = await users.updateOne({ _id: targetOid }, { $set: userSet });
@@ -5706,6 +5879,9 @@ export async function updateCompanyUserByCompanyAdmin(
       }
       throw updateError;
     }
+  }
+  if (identityBefore && changesMemberReportIdentity(identityBefore, userSet)) {
+    await markMemberReportIdentityChanged(db, targetOid, now);
   }
 
   await userProfiles.updateOne(
@@ -5805,6 +5981,10 @@ export async function deleteCompanyUserByCompanyAdmin(request: Request, userId: 
         { _id: link._id },
         { $set: { productIds: remainingProductIds, updatedAt: new Date() } },
       );
+      // خرج العضو من جدول معدّي تقارير الآلات والمعدات في المشاريع التي اختارته
+      if (membershipShownInMvReports(link.role, link.productIds) && !membershipShownInMvReports(link.role, remainingProductIds)) {
+        await markCompanyReportSettingsChanged(db, [companyOid]);
+      }
       await recordActivities(
         context.session._id,
         context.identityId,
@@ -5849,6 +6029,10 @@ export async function deleteCompanyUserByCompanyAdmin(request: Request, userId: 
     });
   }
   await userCompanyMemberships.deleteOne({ _id: link._id });
+  // خرج العضو من جدول معدّي تقارير الآلات والمعدات في المشاريع التي اختارته
+  if (membershipShownInMvReports(link.role, link.productIds)) {
+    await markCompanyReportSettingsChanged(db, [companyOid]);
+  }
   const remaining = await userCompanyMemberships.countDocuments({ userId: memberOid });
   if (remaining === 0) {
     const user = await users.findOne({ _id: memberOid });
@@ -5901,21 +6085,40 @@ export async function deleteCompanyUserByCompanyAdmin(request: Request, userId: 
   };
 }
 
+/**
+ * يُخرج المستخدم من كل أجهزته فعلًا مثل ‎logoutUser‎: الجلسة تفقد المستخدم (‎userId: null‎) وتُمسح من
+ * الذاكرة المؤقتة. ‎isActive: false‎ وحده لا يكفي: ‎context.ts‎ يعيد تفعيل الجلسة مع أول طلب بمستخدمها.
+ * كل جلسات المستخدم لا النشطة فقط: جلسة أُوقفت سابقًا بلا مسح ‎userId‎ كانت ستعود بالطريقة نفسها.
+ */
 async function forceLogoutUserSessions(userIds: import("mongodb").ObjectId[]) {
   if (userIds.length === 0) return;
+  await forceEndSessions({ userId: { $in: userIds } });
+}
+
+/** نفس الإنهاء الكامل لكل جلسات هوية (جهاز) من صفحة المشرف العام: حظر أو خروج عن طريق ‎identityId‎. */
+async function forceLogoutIdentitySessions(identityIds: string[]) {
+  if (identityIds.length === 0) return;
+  await forceEndSessions({ identityId: { $in: identityIds } });
+}
+
+/** الدالة المشتركة: ‎isActive: false‎ للنشطة، ثم ‎userId/activeCompanyId: null‎ للكل، ثم المسح من الذاكرة المؤقتة. */
+async function forceEndSessions(filter: Filter<SessionDoc>) {
   const db = await getMongoDb();
   const { sessions } = getAuthCollections(db);
   const now = new Date();
+  const rows = await sessions.find(filter, { projection: { _id: 1 } }).toArray();
+  if (rows.length === 0) return;
+  const sessionIds = rows.map((row) => row._id);
+  // وقت الانتهاء للجلسات النشطة فقط؛ المنتهية سابقًا تحتفظ بوقت انتهائها
   await sessions.updateMany(
-    { userId: { $in: userIds }, isActive: true },
-    {
-      $set: {
-        isActive: false,
-        endTime: now,
-        lastSeenAt: now,
-      },
-    }
+    { _id: { $in: sessionIds }, isActive: true },
+    { $set: { isActive: false, endTime: now, lastSeenAt: now } },
   );
+  await sessions.updateMany(
+    { _id: { $in: sessionIds } },
+    { $set: { userId: null, activeCompanyId: null } },
+  );
+  await Promise.all(sessionIds.map((sessionId) => deleteCachedSession(sessionId)));
 }
 
 const updateCompanyBySuperAdminSchema = z.object({
@@ -6059,6 +6262,10 @@ export async function updateCompanyBySuperAdmin(
           ...(updates.valueTechProductIds !== undefined
             ? { valueTechProductIds: updates.valueTechProductIds }
             : {}),
+          // اسم الشركة يُطبع في التقرير (اسم منشأة التقييم)
+          ...(updates.companyName !== undefined && updates.companyName !== company.name
+            ? { reportSettingsUpdatedAt: now }
+            : {}),
           updatedAt: now,
         },
       }
@@ -6101,6 +6308,10 @@ export async function updateCompanyBySuperAdmin(
     if (updates.adminPhone !== undefined) {
       const p = requirePhoneIdentifier(updates.adminPhone);
       await assertPhoneIdentifierAvailable(users, p, adminId);
+      const adminBefore = await users.findOne(
+        { _id: adminId },
+        { projection: { username: 1, valuationReportDisplayName: 1 } },
+      );
       await users.updateOne(
         { _id: adminId },
         {
@@ -6112,6 +6323,10 @@ export async function updateCompanyBySuperAdmin(
           },
         }
       );
+      // اسم الدخول القديم قد يكون هو الاسم المطبوع للمدير في التقرير
+      if (changesMemberReportIdentity(adminBefore, { username: p })) {
+        await markMemberReportIdentityChanged(db, adminId, now);
+      }
     }
     if (adminId && (updates.adminEmail !== undefined || updates.adminPhone !== undefined)) {
       const u = await users.findOne({ _id: adminId });
@@ -6237,6 +6452,10 @@ export async function deleteCompanyMemberBySuperAdmin(
   }
 
   await userCompanyMemberships.deleteOne({ _id: link._id });
+  // خرج العضو من جدول معدّي تقارير الآلات والمعدات في المشاريع التي اختارته
+  if (membershipShownInMvReports(link.role, link.productIds)) {
+    await markCompanyReportSettingsChanged(db, [companyOid]);
+  }
   const remaining = await userCompanyMemberships.countDocuments({ userId: memberOid });
   if (remaining === 0) {
     const user = await users.findOne({ _id: memberOid });
@@ -6778,7 +6997,7 @@ export async function updateAdminUserState(request: Request, body: unknown) {
 
   const payload = parsed.data;
   const db = await getMongoDb();
-  const { users, sessions, blockedEntities } = getAuthCollections(db);
+  const { users, blockedEntities } = getAuthCollections(db);
 
   if (payload.targetType === "user") {
     const targetOid = tryParseObjectId(payload.targetId);
@@ -6800,16 +7019,7 @@ export async function updateAdminUserState(request: Request, body: unknown) {
           },
         }
       );
-      await sessions.updateMany(
-        { userId: user._id, isActive: true },
-        {
-          $set: {
-            isActive: false,
-            endTime: new Date(),
-            lastSeenAt: new Date(),
-          },
-        }
-      );
+      await forceLogoutUserSessions([user._id]);
     } else if (payload.action === "unblock") {
       await users.updateOne(
         { _id: user._id },
@@ -6822,16 +7032,7 @@ export async function updateAdminUserState(request: Request, body: unknown) {
         }
       );
     } else {
-      await sessions.updateMany(
-        { userId: user._id, isActive: true },
-        {
-          $set: {
-            isActive: false,
-            endTime: new Date(),
-            lastSeenAt: new Date(),
-          },
-        }
-      );
+      await forceLogoutUserSessions([user._id]);
     }
   } else {
     const normalizedIdentityIds = Array.from(
@@ -6868,38 +7069,14 @@ export async function updateAdminUserState(request: Request, body: unknown) {
         })),
         { ordered: false }
       );
-      await sessions.updateMany(
-        {
-          identityId: { $in: targetIdentityIds },
-          isActive: true,
-        },
-        {
-          $set: {
-            isActive: false,
-            endTime: new Date(),
-            lastSeenAt: new Date(),
-          },
-        }
-      );
+      await forceLogoutIdentitySessions(targetIdentityIds);
     } else if (payload.action === "unblock") {
       await blockedEntities.deleteMany({
         entityType: "identity",
         entityId: { $in: targetIdentityIds },
       });
     } else {
-      await sessions.updateMany(
-        {
-          identityId: { $in: targetIdentityIds },
-          isActive: true,
-        },
-        {
-          $set: {
-            isActive: false,
-            endTime: new Date(),
-            lastSeenAt: new Date(),
-          },
-        }
-      );
+      await forceLogoutIdentitySessions(targetIdentityIds);
     }
   }
 
@@ -7831,3 +8008,38 @@ for (const kind of ["companyLogo", "userSignature", "signatorySignature"]) {
     },
   });
 }
+
+/**
+ * الاسترجاع من سلة المحذوفات يغيّر ما يُطبع في التقرير دون المرور بحفظ الإعدادات، فيُسجَّل في
+ * ‎reportSettingsUpdatedAt‎: قوالب Word/PowerPoint وباقي إعدادات التقرير، والمفوّض بالتوقيع (معدّ التقرير)
+ * وتوقيعه، وشعار الشركة، وتوقيع العضو، والعضو العائد إلى جدول معدّي التقرير.
+ */
+async function markReportSettingsChangedByRestore(entry: MvTrashEntry) {
+  const db = await getMongoDb();
+  const { companies, users } = getAuthCollections(db);
+  const now = new Date();
+  const embedded = entry.embedded;
+  if (embedded) {
+    const field = embedded.path[0]?.field ?? "";
+    const companyId = mvTrashObjectId(embedded.docId);
+    if (
+      embedded.collection === companies.collectionName &&
+      companyId &&
+      (field.startsWith("reportDefaults.") || field === "reportOnlySignatories")
+    ) {
+      await markCompanyReportSettingsChanged(db, [companyId], now);
+    }
+    return;
+  }
+  const docId = mvTrashObjectId(entry.data.docId);
+  if ((entry.kind === "companyLogo" || entry.kind === "signatorySignature") && docId &&
+    entry.data.collection === companies.collectionName) {
+    await markCompanyReportSettingsChanged(db, [docId], now);
+  } else if (entry.kind === "userSignature" && docId && entry.data.collection === users.collectionName) {
+    await markMemberReportIdentityChanged(db, docId, now);
+  } else if (entry.kind === "companyUser" && entry.companyId) {
+    // سجلات حذف العضو تُنشأ من نظام الآلات والمعدات فقط: يعود إلى جدول معدّي التقرير
+    await markCompanyReportSettingsChanged(db, [entry.companyId], now);
+  }
+}
+onMvTrashRestored(markReportSettingsChangedByRestore);

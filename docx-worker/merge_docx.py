@@ -41,6 +41,7 @@ IMAGE_REL_TYPE = (
 
 # متغيرات قالب «تقرير تقييم.docx». المصدر الوحيد هو النص الظاهر بين « » أو << >>.
 # القيم هي مفاتيح textValues القادمة من الخادم؛ لا تُقرأ أسماء حقول Word لتحديد القيمة.
+# نفس الأسماء في PPTX_TEMPLATE_VARIABLE_ALIASES (اختبار tests/template-variable-aliases.test.ts).
 PLACEHOLDER_FIELDS: dict[str, str] = {
     "عنوان_التقرير": "reportTitle",
     "العميل": "clientName",
@@ -51,12 +52,14 @@ PLACEHOLDER_FIELDS: dict[str, str] = {
     "الأسلوب_المستخدم": "valuationMethod",
     "الغرض_من_التقييم": "valuationPurpose",
     "اساس_القيمة": "valuationBasis",
+    "أساس_القيمة": "valuationBasis",
     "تاريخ_التقييم": "valuationDate",
     "تاريخ_الاتفاقية": "agreementDate",
     "تاريخ_المعاينة": "inspectionDate",
     "أصلأصول": "assetSingularPlural",
     "نشاط_الشركة": "clientActivity",
     "ممثل_العميل": "clientRepresentativeName",
+    "صفة": "clientRepresentativeRole",
     "صفتة": "clientRepresentativeRole",
     "هوية_المستخدمين_الأخرين": "intendedUsers",
     "الأصل_المعنية_الأصل_محل_التقييم": "assetSubjectDescription",
@@ -64,6 +67,7 @@ PLACEHOLDER_FIELDS: dict[str, str] = {
     "فرضية_القيمة": "valuePremiseDefinition",
     "المدينة": "inspectionLocation",
     "رابط_قوقل_ماب": "inspectionMapUrl",
+    "رأي_القيمة_رقما_وكتابة": "finalValueOpinion",
     "رأي_القيمة_رقما_وكتابتا": "finalValueOpinion",
 }
 

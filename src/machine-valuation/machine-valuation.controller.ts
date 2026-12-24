@@ -422,7 +422,7 @@ export class MachineValuationController {
   ) {
     const context = await requestContextOnce(req);
     applyContextCookies(res, context);
-    return this.mvService.duplicateProject(id, toMvAccess(context), body?.locale);
+    return this.mvService.duplicateProject(id, toMvAccess(context), body?.locale, req.header("idempotency-key"));
   }
 
   @Post("projects/:id/clone-report-data")

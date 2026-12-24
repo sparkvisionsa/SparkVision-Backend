@@ -154,8 +154,12 @@ const PPTX_TEMPLATE_VARIABLE_KEYS = [
 
 type PptxTemplateVariableKey = (typeof PPTX_TEMPLATE_VARIABLE_KEYS)[number];
 
-/** Arabic Word-template variables remain valid in PowerPoint templates. */
-const PPTX_TEMPLATE_VARIABLE_ALIASES: Record<string, PptxTemplateVariableKey> = {
+/**
+ * Arabic Word-template variables remain valid in PowerPoint templates.
+ * Same names as `PLACEHOLDER_FIELDS` in docx-worker/merge_docx.py and
+ * `DEFAULT_BINDINGS` in the frontend (tests/template-variable-aliases.test.ts).
+ */
+export const PPTX_TEMPLATE_VARIABLE_ALIASES: Record<string, PptxTemplateVariableKey> = {
   "\u0639\u0646\u0648\u0627\u0646_\u0627\u0644\u062a\u0642\u0631\u064a\u0631": "reportTitle",
   "\u0627\u0644\u0639\u0645\u064a\u0644": "clientName",
   "\u062a\u0627\u0631\u064a\u062e_\u0625\u0635\u062f\u0627\u0631_\u0627\u0644\u062a\u0642\u0631\u064a\u0631": "reportIssueDate",
@@ -173,6 +177,7 @@ const PPTX_TEMPLATE_VARIABLE_ALIASES: Record<string, PptxTemplateVariableKey> = 
   "\u0646\u0634\u0627\u0637_\u0627\u0644\u0634\u0631\u0643\u0629": "clientActivity",
   "\u0645\u0645\u062b\u0644_\u0627\u0644\u0639\u0645\u064a\u0644": "clientRepresentativeName",
   "\u0635\u0641\u0629": "clientRepresentativeRole",
+  "\u0635\u0641\u062a\u0629": "clientRepresentativeRole",
   "\u0647\u0648\u064a\u0629_\u0627\u0644\u0645\u0633\u062a\u062e\u062f\u0645\u064a\u0646_\u0627\u0644\u0623\u062e\u0631\u064a\u0646": "intendedUsers",
   "\u0627\u0644\u0623\u0635\u0644_\u0627\u0644\u0645\u0639\u0646\u064a\u0629_\u0627\u0644\u0623\u0635\u0644_\u0645\u062d\u0644_\u0627\u0644\u062a\u0642\u064a\u064a\u0645": "assetSubjectDescription",
   "\u0623\u0633\u0627\u0633_\u0627\u0644\u0642\u064a\u0645\u0629_\u0627\u0644\u0645\u0633\u062a\u062e\u062f\u0645": "valuationBasisDefinition",
@@ -180,6 +185,7 @@ const PPTX_TEMPLATE_VARIABLE_ALIASES: Record<string, PptxTemplateVariableKey> = 
   "\u0627\u0644\u0645\u062f\u064a\u0646\u0629": "inspectionLocation",
   "\u0631\u0627\u0628\u0637_\u0642\u0648\u0642\u0644_\u0645\u0627\u0628": "inspectionMapUrl",
   "\u0631\u0623\u064a_\u0627\u0644\u0642\u064a\u0645\u0629_\u0631\u0642\u0645\u0627_\u0648\u0643\u062a\u0627\u0628\u0629": "finalValueOpinion",
+  "\u0631\u0623\u064a_\u0627\u0644\u0642\u064a\u0645\u0629_\u0631\u0642\u0645\u0627_\u0648\u0643\u062a\u0627\u0628\u062a\u0627": "finalValueOpinion",
 };
 
 function sanitizeForXml(value: string): string {
@@ -231,7 +237,7 @@ function formatFinalValueOpinion(reportData: Record<string, unknown>): string {
   const words = String(reportData.finalValueWords || "").trim();
   if (!amount) return words;
   const withCurrency = `(${amount} \u0631.\u0633)`;
-  return words ? `${withCurrency}${words}` : withCurrency;
+  return words ? `${withCurrency} ${words}` : withCurrency;
 }
 
 function buildClientIdentity(reportData: Record<string, unknown>): string {

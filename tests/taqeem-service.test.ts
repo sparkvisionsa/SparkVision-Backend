@@ -303,7 +303,7 @@ test("adopting the assets total needs the total the user confirmed", async () =>
   const result = await taqeem.patchSettings(id, ctx, { adoptAssetsTotal: { expectedTotal: 570000 } });
   assert.equal(result.totals.finalValue, 570000);
   const stored = (await project(projectId))!.reportData;
-  assert.deepEqual([stored.finalValue, stored.finalValueWords], [570000, "خمسمائة وسبعون ألفًا ريال سعودي لا غير"]);
+  assert.deepEqual([stored.finalValue, stored.finalValueWords], [570000, "خمسمائة وسبعون ألف ريال سعودي لا غير"]);
   assert.equal(stored.clientName, "شركة المثال");
 });
 
@@ -343,6 +343,20 @@ test("report PDF: draft, fake, stale and undated files are refused; a replaced v
   const pack = await taqeem.getPackage(id, ctx);
   assert.equal(pack.reportPdf.available, false);
   assert.ok(blockers(pack).includes("report_pdf_missing"));
+});
+
+test("report PDF: company report settings or signatories changed after the file was made are refused", async () => {
+  // المشروع وأصوله آخر تعديل لها قبل دقيقة، والملف أُنشئ قبل ‎30‎ ثانية
+  const { id } = await seedProject();
+  const companies = db.collection("companies");
+  try {
+    await companies.updateOne({ _id: companyId }, { $set: { reportSettingsUpdatedAt: new Date(Date.now() - 10_000) } });
+    await rejects(taqeem.approveReportPdf(id, ctx, await pdfFile(), { ageMs: "30000" }), 409, "report_outdated");
+    await companies.updateOne({ _id: companyId }, { $set: { reportSettingsUpdatedAt: new Date(Date.now() - 120_000) } });
+    await taqeem.approveReportPdf(id, ctx, await pdfFile(), { ageMs: "30000" });
+  } finally {
+    await companies.updateOne({ _id: companyId }, { $unset: { reportSettingsUpdatedAt: "" } });
+  }
 });
 
 test("Excel: assets file needs complete assets, full file is always available", async () => {
@@ -409,6 +423,35 @@ test("copies never carry the Taqeem approval", async () => {
   await mv.cloneReportDataFromProject(target.id, id, ctx);
   assert.equal((await project(target.projectId))!.reportData.clientName, "شركة المثال");
   assert.equal((await project(target.projectId))!.taqeem, undefined);
+});
+
+test("a copy whose number could not be reserved never keeps the source report number", async () => {
+  const { id, projectId } = await seedProject(1);
+  await db.collection("mv_projects").updateOne({ _id: projectId }, { $set: { "reportData.reportReference": "PO26000100" } });
+  // فشل حجز الرقم داخل ‎createProject‎: النسخة تُنشأ بلا رقم ولا رقم مرجعي
+  const original = mv.createProject.bind(mv);
+  const stub = async (...args: Parameters<typeof original>) => {
+    const created = await original(...args);
+    await db.collection("mv_projects").updateOne(
+      { _id: new ObjectId(String(created._id)) },
+      { $unset: { displayNumber: "", referenceNumber: "", "reportData.reportReference": "" } },
+    );
+    return { ...created, displayNumber: undefined, referenceNumber: null, reportData: {} } as unknown as Awaited<ReturnType<typeof original>>;
+  };
+  (mv as unknown as { createProject: typeof original }).createProject = stub as typeof original;
+  let copyId: ObjectId;
+  try {
+    const copy = await mv.duplicateProject(id, ctx, "ar" as never) as unknown as { _id?: string; project?: { _id: string } };
+    copyId = new ObjectId(copy._id ?? copy.project!._id);
+  } finally {
+    delete (mv as unknown as { createProject?: unknown }).createProject;
+  }
+  await mv.getProject(copyId.toString(), ctx, { picAssetMode: "summary" });
+  const stored = (await project(copyId))!;
+  assert.equal(stored.reportData.clientName, "شركة المثال");
+  assert.notEqual(stored.reportData.reportReference, "PO26000100");
+  assert.ok(stored.referenceNumber && stored.referenceNumber !== "PO26000100", "the copy gets its own number when opened");
+  assert.equal(stored.reportData.reportReference, stored.referenceNumber);
 });
 
 test("old projects open and save as before", async () => {

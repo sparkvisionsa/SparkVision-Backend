@@ -120,6 +120,6 @@ test("participants: suggestion covers every role and totals exactly 100", () => 
 });
 
 test("number words match the report-data page", () => {
-  assert.equal(numberToArabicRiyalWords(285000), "مائتان وخمسة وثمانون ألفًا ريال سعودي لا غير");
+  assert.equal(numberToArabicRiyalWords(285000), "مائتان وخمسة وثمانون ألف ريال سعودي لا غير");
   assert.equal(numberToArabicRiyalWords(0), "صفر ريال سعودي لا غير");
 });

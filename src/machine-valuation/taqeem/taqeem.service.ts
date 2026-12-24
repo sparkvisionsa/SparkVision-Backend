@@ -794,21 +794,33 @@ export class TaqeemService {
   }
 
   /**
-   * النسخة الناتجة من التصدير تصل مع عمرها (منذ إنشائها في المتصفح). إن تغيّر المشروع أو أصوله بعدها
-   * فالملف لا يطابق البيانات الحالية ولا يُعتمد لها.
+   * النسخة الناتجة من التصدير تصل مع عمرها (منذ إنشائها في المتصفح). إن تغيّر المشروع أو أصوله، أو إعدادات
+   * تقرير الشركة أو المفوّضون بالتوقيع (‎reportSettingsUpdatedAt‎)، بعدها فالملف لا يطابق البيانات الحالية ولا يُعتمد لها.
    */
   private async assertGeneratedFromCurrentData(project: LoadedProject, ageMs: number) {
     if (!Number.isFinite(ageMs) || ageMs < 0) throw new BadRequestException("عمر الملف غير صالح.");
     const db = await getMongoDb();
-    const lastAsset = await db
-      .collection<AssetDoc>(ASSETS_COLLECTION)
-      .find({ projectId: project._id, isAssetFolder: true } as Filter<AssetDoc>, { projection: { updatedAt: 1 } })
-      .sort({ updatedAt: -1 })
-      .limit(1)
-      .next();
+    const companyId =
+      project.companyId instanceof ObjectId
+        ? project.companyId
+        : ObjectId.isValid(String(project.companyId ?? "")) ? new ObjectId(String(project.companyId)) : null;
+    const [lastAsset, company] = await Promise.all([
+      db
+        .collection<AssetDoc>(ASSETS_COLLECTION)
+        .find({ projectId: project._id, isAssetFolder: true } as Filter<AssetDoc>, { projection: { updatedAt: 1 } })
+        .sort({ updatedAt: -1 })
+        .limit(1)
+        .next(),
+      companyId
+        ? getAuthCollections(db).companies.findOne({ _id: companyId }, { projection: { reportSettingsUpdatedAt: 1 } })
+        : null,
+    ]);
     const time = (value: unknown) => new Date((value as Date | undefined) ?? 0).getTime() || 0;
-    if (Math.max(time(project.updatedAt), time(lastAsset?.updatedAt)) > Date.now() - ageMs) {
-      throw conflict("report_outdated", "تغيّرت بيانات المشروع بعد إنشاء هذا الملف. أنشئ التقرير من جديد ثم اعتمده.");
+    if (
+      Math.max(time(project.updatedAt), time(lastAsset?.updatedAt), time(company?.reportSettingsUpdatedAt)) >
+      Date.now() - ageMs
+    ) {
+      throw conflict("report_outdated", "تغيّرت بيانات المشروع أو إعدادات التقرير بعد إنشاء هذا الملف. أنشئ التقرير من جديد ثم اعتمده.");
     }
   }
 

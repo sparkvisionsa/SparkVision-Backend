@@ -300,6 +300,8 @@ export interface CompanyReportWordTemplate {
   variableMappings?: CompanyReportTemplateVariableMapping[];
   /** Variables intentionally left untouched when the template is merged. */
   excludedVariableNames?: string[];
+  /** ملف القالب غير موجود في التخزين وقت آخر حفظ: يبقى القالب ويُطلب رفع ملفه من جديد. */
+  fileMissing?: boolean;
 }
 
 /**
@@ -326,6 +328,8 @@ export interface CompanyReportPptxTemplate {
   variableMappings?: CompanyReportTemplateVariableMapping[];
   /** Variables intentionally left untouched when the template is merged. */
   excludedVariableNames?: string[];
+  /** ملف القالب غير موجود في التخزين وقت آخر حفظ: يبقى القالب ويُطلب رفع ملفه من جديد. */
+  fileMissing?: boolean;
 }
 
 export type CompanyReportTemplateKind = "word" | "pptx";
@@ -448,6 +452,12 @@ export interface CompanyDoc {
   reportOnlySignatories?: CompanyReportOnlySignatory[];
   /** قوالب أقسام التقرير النهائي الافتراضية (نطاق العمل، المنهجية، الافتراضات). */
   reportDefaults?: CompanyReportDefaults;
+  /**
+   * آخر تغيير في إعدادات التقرير (‎reportDefaults‎) أو في المفوّضين بالتوقيع (معدّو التقارير فقط، أو
+   * اسم/مسمى/عضوية/توقيع عضو). ملف ‎PDF‎ أُنشئ قبله لا يُعتمد في «قيمة». ‎updatedAt‎ لا يصلح بديلًا:
+   * يتغيّر مع كل مشروع جديد (حجز العدّاد).
+   */
+  reportSettingsUpdatedAt?: Date;
   /**
    * عدّاد ترقيم تسلسلي للمشاريع داخل الشركة (1, 2, 3, ...).
    * يُستخدم في الزيادة الذرية عند إنشاء مشروع لإنتاج `displayNumber`.

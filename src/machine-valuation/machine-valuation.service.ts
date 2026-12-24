@@ -7169,6 +7169,8 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     id: string,
     ctx: MvAccessContext,
     localeRaw?: string | null,
+    /** ‎Idempotency-Key‎ مثل الإنشاء: إعادة الطلب نفسه ترجع النسخة نفسها بدل نسخة ثانية. */
+    idempotencyKeyRaw?: string | null,
   ) {
     const db = await getMongoDb();
     const _id = toId(id);
@@ -7198,13 +7200,23 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
       projectReportType(source),
       [],
       [],
+      undefined,
+      idempotencyKeyRaw,
     );
 
     const reportData = sanitizeReportData(source.reportData);
+    // النسخة لا تأخذ القيمة النهائية وتفقيطها (مثل نسخ بيانات التقرير والطريق البديل
+    // ‎reportDataForClone‎ في الواجهة). باقي البيانات والتواريخ تُنسخ كما هي.
+    delete reportData.finalValue;
+    delete reportData.finalValueWords;
     const createdReference =
       created.referenceNumber?.trim() || created.reportData?.reportReference?.trim() || "";
     if (createdReference) {
       reportData.reportReference = createdReference;
+    } else {
+      // فشل حجز رقم النسخة: لا يبقى رقم المصدر؛ ‎ensureDisplayNumberForProject‎ يعطيها رقمها عند فتحها
+      // (مثل الطريق البديل في الواجهة).
+      delete reportData.reportReference;
     }
     const updated = await this.updateProject(created._id, ctx, { reportData });
     return {
@@ -7311,9 +7323,10 @@ export class MachineValuationService implements OnModuleInit, OnModuleDestroy {
     if (!hasMeaningfulSanitizedReportData(reportData)) {
       return { ok: false as const, empty: true as const, project: null };
     }
+    // رقم التقرير الذي عدّله المستخدم أولًا، ثم رقم العدّاد (نفس ترتيب ‎updateProject‎)
     const keepReference =
-      trimReferenceNumber(target.referenceNumber) ||
-      trimReferenceNumber(target.reportData?.reportReference);
+      trimReferenceNumber(target.reportData?.reportReference) ||
+      trimReferenceNumber(target.referenceNumber);
     if (keepReference) {
       reportData.reportReference = keepReference;
     }
