@@ -6,6 +6,9 @@ import { SupportAuthService } from "../support/support-auth.service";
 import { canAccessTicket, idSchema, type SupportActor, type SupportTicket } from "../support/support.types";
 import { getMongoDb } from "../server/mongodb";
 import { ObjectId } from "mongodb";
+import { getAuthCollections } from "../server/auth-tracking/collections";
+import { projectCompanyId } from "./project-company";
+import { PRESENCE_SWEEP_MS, ProjectPresence, canEnterProjectPresence, parsePresenceEnter, presenceDisplayName } from "./project-presence";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -35,6 +38,11 @@ export function isAllowedRealtimeOrigin(origin: string | undefined, host: string
 export class RealtimeService implements OnModuleDestroy {
   private io?: Server;
   private readonly logger = new Logger(RealtimeService.name);
+  /** «يعمل حاليًا» على المشاريع: في الذاكرة فقط، ويصل لغرفة شركة المشروع وحدها. */
+  private readonly projectPresence = new ProjectPresence((companyId, update) => {
+    this.io?.to(`company:${companyId}`).emit("mv:presence", update);
+  });
+  private presenceSweep?: ReturnType<typeof setInterval>;
   constructor(private readonly auth: SupportAuthService) {}
 
   attach(server: HttpServer) {
@@ -57,6 +65,9 @@ export class RealtimeService implements OnModuleDestroy {
       // rooms instead of rejoining and refetching everything.
       connectionStateRecovery: { maxDisconnectionDuration: 60_000, skipMiddlewares: false },
     });
+    clearInterval(this.presenceSweep);
+    this.presenceSweep = setInterval(() => this.projectPresence.sweep(), PRESENCE_SWEEP_MS);
+    this.presenceSweep.unref();
     this.io.use(async (socket, next) => {
       try { socket.data.actor = await this.auth.resolve(socket.request as Request); next(); }
       catch { next(new Error("unauthorized")); }
@@ -103,7 +114,40 @@ export class RealtimeService implements OnModuleDestroy {
           socket.to(`ticket:${ticketId}`).emit("support:typing", { ticketId, typing: Boolean(typing), userId: current.userId, name: current.name });
         } catch { socket.disconnect(true); }
       });
-      socket.on("disconnect", () => { clearInterval(timer); this.publishPresence(); });
+      // «يعمل حاليًا»: التبويب داخل مشروع. نفس حماية ‎support:watch‎ (ack، وallowEvent،
+      // وrefreshActor)، والمشروع تابع لشركة المستخدم أو المستخدم ‎super admin‎.
+      socket.data.presenceSeq = 0;
+      socket.on("mv:presence:enter", async (payload: unknown, ack?: (result: object) => void) => {
+        if (typeof ack !== "function") return;
+        const seq = ++socket.data.presenceSeq;
+        try {
+          if (!this.allowEvent(socket)) return ack({ ok: false });
+          const input = parsePresenceEnter(payload);
+          if (!input) return ack({ ok: false });
+          const current = await this.refreshActor(socket);
+          const owner = await projectCompanyId(input.projectId);
+          if (!owner || !canEnterProjectPresence(current, owner)) return ack({ ok: false });
+          const name = await this.presenceName(current.userId).catch(() => current.phone || current.name);
+          // خروج أو دخول أحدث وصل أثناء القراءة: هو الأصح.
+          if (seq !== socket.data.presenceSeq || !socket.connected) return ack({ ok: false });
+          this.projectPresence.enter(socket.id, { ...input, userId: current.userId, name, companyId: owner });
+          ack({ ok: true });
+        } catch { ack({ ok: false }); }
+      });
+      socket.on("mv:presence:leave", (payload: unknown) => {
+        socket.data.presenceSeq += 1;
+        const projectId = payload && typeof payload === "object" ? (payload as { projectId?: unknown }).projectId : undefined;
+        this.projectPresence.leave(socket.id, typeof projectId === "string" ? projectId : undefined);
+      });
+      socket.on("mv:presence:snapshot", async (ack?: (result: object) => void) => {
+        if (typeof ack !== "function") return;
+        try {
+          if (!this.allowEvent(socket)) return ack({ ok: false });
+          const current = await this.refreshActor(socket);
+          ack({ ok: true, projects: current.companyId ? this.projectPresence.snapshot(current.companyId) : [] });
+        } catch { ack({ ok: false }); }
+      });
+      socket.on("disconnect", () => { clearInterval(timer); this.projectPresence.disconnect(socket.id); this.publishPresence(); });
     });
   }
 
@@ -111,6 +155,23 @@ export class RealtimeService implements OnModuleDestroy {
     const now = Date.now();
     if (!socket.data.rate || socket.data.rate.at < now - 10_000) socket.data.rate = { at: now, count: 0 };
     return ++socket.data.rate.count <= 30;
+  }
+
+  /** الاسم الظاهر في «يعمل حاليًا»: الاسم، ثم اسم التقرير، ثم الجوال (‎presenceDisplayName‎). */
+  private async presenceName(userId: string): Promise<string> {
+    const db = await getMongoDb();
+    const { users, userProfiles } = getAuthCollections(db);
+    const id = new ObjectId(userId);
+    const [user, profile] = await Promise.all([
+      users.findOne({ _id: id }, { projection: { name: 1, username: 1, phone: 1, valuationReportDisplayName: 1 } }),
+      userProfiles.findOne({ userId: id }, { projection: { phone: 1, additionalInfo: 1 } }),
+    ]);
+    return presenceDisplayName({ user, profile });
+  }
+
+  /** كتابة ناجحة على مشروع من تبويب يحمل رأس ‎x-sv-client-id‎ (من ‎RealtimeInterceptor‎). */
+  recordProjectWrite(userId: string, tabId: string, projectId: string) {
+    this.projectPresence.recordWrite(userId, tabId, projectId);
   }
 
   private async refreshActor(socket: Socket) {
@@ -172,5 +233,5 @@ export class RealtimeService implements OnModuleDestroy {
       if ((socket.data.actor as SupportActor)?.sessionId === sessionId) socket.disconnect(true);
     }
   }
-  onModuleDestroy() { this.io?.close(); }
+  onModuleDestroy() { clearInterval(this.presenceSweep); this.io?.close(); }
 }

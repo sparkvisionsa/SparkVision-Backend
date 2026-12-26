@@ -1,11 +1,9 @@
 import { Injectable, NestInterceptor, ExecutionContext, CallHandler, Logger } from "@nestjs/common";
 import { tap } from "rxjs";
 import type { Request } from "express";
-import { ObjectId } from "mongodb";
 import { requestContextOnce, resolveRequestContext } from "../server/auth-tracking/context";
-import { getMongoDb } from "../server/mongodb";
-import { MV_PROJECTS_COLLECTION } from "../machine-valuation/collections";
 import { RealtimeService } from "./realtime.service";
+import { projectCompanyId } from "./project-company";
 
 /** Header a browser tab sends with its writes, so it can recognise its own echo. */
 export const REALTIME_CLIENT_HEADER = "x-sv-client-id";
@@ -34,14 +32,6 @@ export function companyIdOfResponse(value: unknown): string | null {
   const raw = row.companyId ?? row.project?.companyId;
   const id = raw == null ? "" : String(raw);
   return /^[a-f\d]{24}$/i.test(id) ? id : null;
-}
-
-/** The company that owns a project, read before the write (a permanent delete removes the record). */
-async function projectCompanyId(projectId: string): Promise<string | null> {
-  const db = await getMongoDb();
-  const project = await db.collection(MV_PROJECTS_COLLECTION)
-    .findOne({ _id: new ObjectId(projectId) }, { projection: { companyId: 1 } });
-  return project?.companyId ? String(project.companyId) : null;
 }
 
 @Injectable()
@@ -73,6 +63,8 @@ export class RealtimeInterceptor implements NestInterceptor {
       const actorContext = resource === "mv" ? requestContextOnce(req) : resolveRequestContext(req);
       void Promise.all([actorContext, ownerCompany]).then(([actor, owner]) => {
         if (!actor.user || actor.isUserBlocked || actor.isIdentityBlocked) return;
+        // «يعمل حاليًا»: آخر كتابة لهذا التبويب في هذا المشروع (ذاكرة فقط).
+        if (resource === "mv" && projectId && origin) this.realtime.recordProjectWrite(String(actor.user._id), origin, projectId);
         const companies = [
           actor.company ? String(actor.company._id) : null,
           owner,
